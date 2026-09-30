@@ -115,6 +115,8 @@ class ProductoController extends Controller
                 'maneja_stock' => $data['maneja_stock'] ?? false,
                 'stock'        => $data['stock'] ?? null,
                 'stock_minimo' => $data['stock_minimo'] ?? null,
+                'maneja_stock_preparado' => $data['maneja_stock_preparado'] ?? false,
+                'stock_preparado' => ($data['maneja_stock_preparado'] ?? false) ? ($data['stock_preparado'] ?? 0) : null,
                 'imagen'       => $imagenPath,
             ]);
 
@@ -202,6 +204,9 @@ class ProductoController extends Controller
                 'maneja_stock' => $data['maneja_stock'] ?? false,
                 'stock'        => $data['stock'] ?? null,
                 'stock_minimo' => $data['stock_minimo'] ?? null,
+                'maneja_stock_preparado' => $data['maneja_stock_preparado'] ?? false,
+                'stock_preparado' => ($data['maneja_stock_preparado'] ?? false) ? ($data['stock_preparado'] ?? 0) : null,
+                'stock_pendiente_preparar' => ($data['maneja_stock_preparado'] ?? false) ? (int) ($producto->stock_pendiente_preparar ?? 0) : 0,
                 'imagen'       => $producto->imagen,
             ]);
 
@@ -298,7 +303,7 @@ class ProductoController extends Controller
         $request->merge(['sku' => $sku !== '' ? $sku : null]);
         $productoActual = $request->route('producto');
 
-        return $request->validate([
+        $data = $request->validate([
             'categoria_id' => 'required|exists:categorias,id',
             'estacion_id' => [
                 'nullable',
@@ -319,6 +324,8 @@ class ProductoController extends Controller
             // Validación condicional: Si maneja_stock es true, estos campos son obligatorios
             'stock'  => 'required_if:maneja_stock,true|nullable|integer|min:0',
             'stock_minimo' => 'required_if:maneja_stock,true|nullable|integer|min:0',
+            'maneja_stock_preparado' => 'sometimes|boolean|prohibited_unless:maneja_stock,true',
+            'stock_preparado' => 'required_if:maneja_stock_preparado,true|nullable|integer|min:0',
             'imagen' => 'nullable|image|mimes:jpg,jpeg,png,webp|max:2048',
             'eliminar_imagen' => 'sometimes|boolean',
             'opciones' => 'nullable|array',
@@ -338,6 +345,12 @@ class ProductoController extends Controller
             'combinaciones.*.opcion_ids' => 'required|array|min:1',
             'combinaciones.*.opcion_ids.*' => 'required|integer|exists:modificador_opciones,id',
         ]);
+        if (($data['maneja_stock_preparado'] ?? false) && (int) ($data['stock_preparado'] ?? 0) > (int) ($data['stock'] ?? 0)) {
+            throw ValidationException::withMessages([
+                'stock_preparado' => 'Los pescados cortados no pueden superar el stock total comprado.',
+            ]);
+        }
+        return $data;
     }
 
     private function sincronizarConfiguraciones(Producto $producto, array $configuraciones): void

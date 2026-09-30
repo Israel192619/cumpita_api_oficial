@@ -119,6 +119,7 @@ Route::middleware('jwt')->group(function () {
         Route::patch('kds/detalles/{detalle}', [CocinaController::class, 'actualizarDetalle']);
         Route::patch('kds/detalles', [CocinaController::class, 'actualizarDetalles']);
         Route::post('kds/sesion', [CocinaController::class, 'registrarSesion']);
+        Route::post('kds/productos/{producto}/stock-preparado', [CocinaController::class, 'registrarStockPreparado']);
     });
 
     Route::middleware('access:caja')->group(function () {

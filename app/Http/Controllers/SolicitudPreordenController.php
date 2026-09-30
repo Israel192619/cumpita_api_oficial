@@ -261,6 +261,7 @@ class SolicitudPreordenController extends Controller
                 if ($producto->maneja_stock && $producto->stock !== null) {
                     abort_if($producto->stock < $detalle->cantidad, 422, "No hay stock suficiente de {$producto->nombre}.");
                     $producto->decrement('stock', $detalle->cantidad);
+                    app(\App\Services\StockPreparadoService::class)->ajustarPorVenta($producto, (int) $detalle->cantidad);
                 }
                 foreach ($detalle->opciones as $detalleOpcion) {
                     $opcion = ModificadorOpcion::lockForUpdate()->findOrFail($detalleOpcion->modificador_opcion_id);

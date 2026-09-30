@@ -282,6 +282,7 @@ class OrdenController extends Controller
 
                     $producto->stock = max(0, (int) $producto->stock - $cantidadSolicitada);
                     $producto->save();
+                    app(\App\Services\StockPreparadoService::class)->ajustarPorVenta($producto, $cantidadSolicitada);
                 }
 
                 foreach ($item['modificadores'] ?? [] as $modificador) {
@@ -715,6 +716,7 @@ class OrdenController extends Controller
                     $producto = Producto::lockForUpdate()->find($detalle->producto_id);
                     if ($producto && $producto->maneja_stock && $producto->stock !== null) {
                         $producto->increment('stock', (int) $detalle->cantidad);
+                        app(\App\Services\StockPreparadoService::class)->ajustarPorVenta($producto, -(int) $detalle->cantidad);
                         $stocksRepuestos[$producto->id] = (int) $producto->fresh()->stock;
                     }
                     foreach ($detalle->opciones as $opcionDetalle) {
@@ -1044,6 +1046,7 @@ class OrdenController extends Controller
 
         $producto->stock = (int) $producto->stock - $diferenciaCantidad;
         $producto->save();
+        app(\App\Services\StockPreparadoService::class)->ajustarPorVenta($producto, $diferenciaCantidad);
     }
 
     private function asegurarEstacionActiva(Producto $producto): void
@@ -1286,6 +1289,7 @@ class OrdenController extends Controller
                 if ($producto && $producto->maneja_stock && $producto->stock !== null) {
                     $producto->stock = (int) $producto->stock + (int) $detalle->cantidad;
                     $producto->save();
+                    app(\App\Services\StockPreparadoService::class)->ajustarPorVenta($producto, -(int) $detalle->cantidad);
                 }
             }
 

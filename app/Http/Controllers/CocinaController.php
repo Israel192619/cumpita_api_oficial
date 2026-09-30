@@ -7,6 +7,7 @@ use App\Models\EstacionTrabajo;
 use App\Models\Orden;
 use App\Models\OrdenDetalle;
 use App\Models\OrdenDetalleEstacion;
+use App\Models\Producto;
 use App\Services\KdsEstacionService;
 use App\Services\KdsAsignacionService;
 use App\Services\PreordenActivationService;
@@ -138,6 +139,23 @@ class CocinaController extends Controller
             'preordenes_programadas' => $preordenes,
             'estacion' => $estacion->only(['id', 'nombre', 'codigo']),
             'estaciones_disponibles' => $this->estacionesDisponibles(),
+            'stock_preparado' => $estacion->codigo === 'PARRILLA' ? $this->stockPreparadoParrilla($estacion->id) : [],
+        ]);
+    }
+
+    public function registrarStockPreparado(Request $request, Producto $producto, \App\Services\StockPreparadoService $stockPreparado)
+    {
+        $data = $request->validate(['cantidad' => ['required', 'integer', 'min:1', 'max:500']]);
+        $estacion = $this->resolverEstacion($request);
+        abort_unless($estacion->codigo === 'PARRILLA', 403, 'Esta acción corresponde a Parrilla.');
+        abort_unless((int) $producto->estacion_id === (int) $estacion->id, 422, 'El producto no pertenece a Parrilla.');
+
+        $producto = DB::transaction(fn () => $stockPreparado->registrarPreparados($producto, (int) $data['cantidad']));
+        return response()->json([
+            'message' => 'Pescados cortados registrados.',
+            'producto_id' => (int) $producto->id,
+            'stock_preparado' => (int) ($producto->stock_preparado ?? 0),
+            'faltan_preparar' => (int) ($producto->stock_pendiente_preparar ?? 0),
         ]);
     }
 
@@ -407,6 +425,24 @@ class CocinaController extends Controller
                 return $data;
             })->filter()->values()->all(),
         ];
+    }
+
+    private function stockPreparadoParrilla(int $estacionId): array
+    {
+        return Producto::where('activo', true)
+            ->where('estacion_id', $estacionId)
+            ->where('maneja_stock_preparado', true)
+            ->orderBy('nombre')
+            ->get(['id', 'nombre', 'stock', 'stock_preparado', 'stock_pendiente_preparar'])
+            ->map(function (Producto $producto) {
+                return [
+                    'producto_id' => (int) $producto->id,
+                    'producto' => $producto->nombre,
+                    'stock_total' => (int) ($producto->stock ?? 0),
+                    'stock_preparado' => (int) ($producto->stock_preparado ?? 0),
+                    'faltan_preparar' => (int) ($producto->stock_pendiente_preparar ?? 0),
+                ];
+            })->values()->all();
     }
 
     private function ajustesCombinacion(OrdenDetalle $detalle, int $estacionId): array

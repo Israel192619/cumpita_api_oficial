@@ -17,7 +17,10 @@ class Producto extends Model
         'activo', 
         'maneja_stock', 
         'stock', 
-        'stock_minimo'
+        'stock_minimo',
+        'maneja_stock_preparado',
+        'stock_preparado',
+        'stock_pendiente_preparar',
     ];
     protected $appends = ['imagen_url', 'modificadores_estructurados'];
 
@@ -27,6 +30,9 @@ class Producto extends Model
         'maneja_stock' => 'boolean',
         'stock'        => 'integer',
         'stock_minimo' => 'integer',
+        'maneja_stock_preparado' => 'boolean',
+        'stock_preparado' => 'integer',
+        'stock_pendiente_preparar' => 'integer',
     ];
 
     public function categoria()

@@ -68,6 +68,7 @@ class OrdenAdicionalController extends Controller
                     ->when($sesionReserva, fn ($query) => $query->where('sesion_id', '!=', $sesionReserva))->sum('cantidad');
                 abort_if((int) $producto->stock - $reservado < $cantidad, 422, 'No hay suficiente stock para '.$producto->nombre.'.');
                 $producto->decrement('stock', $cantidad);
+                app(\App\Services\StockPreparadoService::class)->ajustarPorVenta($producto, $cantidad);
             }
 
             // Se conservan repetidos: Ala + Ala consume dos unidades del mismo inventario.
