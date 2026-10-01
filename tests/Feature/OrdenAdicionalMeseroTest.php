@@ -187,9 +187,22 @@ class OrdenAdicionalMeseroTest extends TestCase
         $quitar = OrdenDetalle::create(['orden_id' => $orden->id, 'producto_id' => $producto->id,
             'estacion_id' => $producto->estacion_id, 'cantidad' => 1, 'precio_unitario' => 20]);
         $quitar->opciones()->create(['modificador_opcion_id' => $opcion->id, 'precio_extra' => 2]);
+        $orden->update(['cliente_id' => null]);
 
-        $this->withToken(JWTAuth::fromUser($mesero))->putJson("/api/servicio/ordenes/{$orden->id}/detalles", [
-            'detalle_ids_conservar' => [$conservar->id],
+        $this->withHeaders(['X-Service-Request' => '1', 'X-Service-Session' => '1'])
+            ->withToken(JWTAuth::fromUser($mesero))->putJson("/api/ordenes/{$orden->id}", [
+            'expected_version' => $orden->fresh()->version,
+            'tipo_orden' => 'dine-in',
+            'subtotal' => 20,
+            'total' => 20,
+            'items' => [[
+                'orden_detalle_id' => $conservar->id,
+                'producto_id' => $producto->id,
+                'cantidad' => 1,
+                'precio_unitario' => 20,
+                'modificadores' => [],
+                'destino_entrega' => 'mesa',
+            ]],
         ])->assertOk()->assertJsonPath('orden.total', '20.00');
 
         $this->assertDatabaseMissing('orden_detalles', ['id' => $quitar->id]);

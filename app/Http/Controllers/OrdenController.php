@@ -516,7 +516,7 @@ class OrdenController extends Controller
                     $clienteId = $this->resolverClientePorNombre($request->cliente_nombre, $request->cliente_telefono);
                 }
 
-                if (!$clienteId) {
+                if (!$clienteId && !$this->esEdicionActivaDesdeServicio($orden)) {
                     throw new \InvalidArgumentException('El cliente es obligatorio para actualizar una orden.');
                 }
 
@@ -1272,6 +1272,7 @@ class OrdenController extends Controller
     private function autorizarMeseroSobrePreorden(Orden $orden): void
     {
         if (!$this->esMesero()) return;
+        if ($this->esEdicionActivaDesdeServicio($orden)) return;
         if ($orden->origen_registro === 'cliente' && in_array($orden->estado_solicitud, ['pendiente', 'vencida'], true)) return;
         abort_unless(
             $orden->tipo_flujo === 'preorden'
@@ -1280,6 +1281,17 @@ class OrdenController extends Controller
             403,
             'Solo puedes consultar o editar tus preórdenes programadas.'
         );
+    }
+
+    private function esEdicionActivaDesdeServicio(Orden $orden): bool
+    {
+        if (!request()->hasHeader('X-Service-Request') || !$this->esMesero()) return false;
+        if ($orden->estado === 'cancelado' || $orden->estado === 'entregado' || $orden->esPreordenProgramada()) return false;
+
+        $usuarioId = (int) auth('api')->id();
+        return (int) $orden->user_id === $usuarioId
+            || (int) $orden->mesero_id === $usuarioId
+            || $orden->asignacionesServicio()->where('mesero_id', $usuarioId)->exists();
     }
 
     /**

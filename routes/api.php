@@ -153,7 +153,6 @@ Route::middleware('jwt')->group(function () {
         Route::get('servicio/ordenes/buscar', [OrdenAdicionalController::class, 'buscar']);
         Route::get('servicio/ordenes/{orden}', [OrdenAdicionalController::class, 'show']);
         Route::post('servicio/ordenes/{orden}/adicionales', [OrdenAdicionalController::class, 'store']);
-        Route::put('servicio/ordenes/{orden}/detalles', [OrdenAdicionalController::class, 'updateDetalles']);
         Route::post('servicio/ordenes/{orden}/cancelar', [OrdenAdicionalController::class, 'cancelar']);
         Route::post('servicio/preordenes/{orden}/activar', [OrdenController::class, 'activarPreorden']);
         Route::get('servicio/fichas', [ServicioController::class, 'index']);
