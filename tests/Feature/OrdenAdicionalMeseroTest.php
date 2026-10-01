@@ -176,6 +176,44 @@ class OrdenAdicionalMeseroTest extends TestCase
         $this->assertEquals(1, $opcion->fresh()->stock);
     }
 
+    public function test_mesero_quita_producto_y_devuelve_stock_de_producto_y_opciones(): void
+    {
+        [$mesero, $orden, $producto] = $this->escenario();
+        $producto->update(['stock' => 8]);
+        $grupo = Modificador::create(['nombre' => 'Presas', 'tipo' => 'multiple', 'requerido' => true, 'activo' => true]);
+        $opcion = ModificadorOpcion::create(['modificador_id' => $grupo->id, 'nombre' => 'Pecho', 'precio_extra' => 2, 'activo' => true, 'maneja_stock' => true, 'stock' => 3]);
+        $conservar = OrdenDetalle::create(['orden_id' => $orden->id, 'producto_id' => $producto->id,
+            'estacion_id' => $producto->estacion_id, 'cantidad' => 1, 'precio_unitario' => 20]);
+        $quitar = OrdenDetalle::create(['orden_id' => $orden->id, 'producto_id' => $producto->id,
+            'estacion_id' => $producto->estacion_id, 'cantidad' => 1, 'precio_unitario' => 20]);
+        $quitar->opciones()->create(['modificador_opcion_id' => $opcion->id, 'precio_extra' => 2]);
+
+        $this->withToken(JWTAuth::fromUser($mesero))->putJson("/api/servicio/ordenes/{$orden->id}/detalles", [
+            'detalle_ids_conservar' => [$conservar->id],
+        ])->assertOk()->assertJsonPath('orden.total', '20.00');
+
+        $this->assertDatabaseMissing('orden_detalles', ['id' => $quitar->id]);
+        $this->assertEquals(9, $producto->fresh()->stock);
+        $this->assertEquals(4, $opcion->fresh()->stock);
+        $this->assertDatabaseHas('historial_cambios_orden', ['orden_id' => $orden->id, 'tipo_cambio' => 'detalle_eliminado', 'user_id' => $mesero->id]);
+    }
+
+    public function test_mesero_cancela_pedido_sin_pago_y_devuelve_todo_el_stock(): void
+    {
+        [$mesero, $orden, $producto] = $this->escenario();
+        $producto->update(['stock' => 8]);
+        OrdenDetalle::create(['orden_id' => $orden->id, 'producto_id' => $producto->id,
+            'estacion_id' => $producto->estacion_id, 'cantidad' => 2, 'precio_unitario' => 20]);
+
+        $this->withToken(JWTAuth::fromUser($mesero))->postJson("/api/servicio/ordenes/{$orden->id}/cancelar", [
+            'motivo' => 'Cliente canceló',
+        ])->assertOk()->assertJsonPath('message', 'Pedido cancelado. El stock fue devuelto.');
+
+        $this->assertDatabaseHas('ordenes', ['id' => $orden->id, 'estado' => 'cancelado', 'estado_pago' => 'completado']);
+        $this->assertEquals(10, $producto->fresh()->stock);
+        $this->assertDatabaseHas('historial_cambios_orden', ['orden_id' => $orden->id, 'tipo_cambio' => 'orden_cancelada', 'user_id' => $mesero->id]);
+    }
+
     private function escenario(): array
     {
         $role = Role::create(['nombre' => 'Mesero']);

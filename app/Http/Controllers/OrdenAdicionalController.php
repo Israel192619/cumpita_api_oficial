@@ -15,6 +15,7 @@ use App\Models\ModificadorOpcion;
 use App\Models\ReservaStock;
 use App\Models\ReservaStockModificador;
 use App\Events\ReservaStockActualizadaEvent;
+use App\Events\StockActualizadoEvent;
 use App\Services\KdsEstacionService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -181,6 +182,132 @@ class OrdenAdicionalController extends Controller
         ], 201);
     }
 
+    public function updateDetalles(Request $request, Orden $orden)
+    {
+        $datos = $request->validate([
+            'detalle_ids_conservar' => ['required', 'array'],
+            'detalle_ids_conservar.*' => ['integer'],
+            'destino_entrega' => ['nullable', 'in:mesa,llevar'],
+        ]);
+        $usuarioId = (int) auth('api')->id();
+        $productoStocks = [];
+        $opcionStocks = [];
+
+        $resultado = DB::transaction(function () use ($orden, $datos, $usuarioId, &$productoStocks, &$opcionStocks) {
+            $orden = Orden::lockForUpdate()->findOrFail($orden->id);
+            $this->asegurarEditablePorMesero($orden, $usuarioId);
+            abort_if($orden->estado === 'entregado', 422, 'El pedido ya fue entregado. Debes corregirlo desde Caja.');
+
+            $detalles = OrdenDetalle::with(['producto', 'estacion', 'opciones.modificadorOpcion.modificador'])
+                ->where('orden_id', $orden->id)->lockForUpdate()->get();
+            $destino = $datos['destino_entrega'] ?? null;
+            $destinos = $detalles->map(fn ($detalle) => $detalle->destino_entrega ?? ($orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar'))->unique();
+            abort_if($destinos->count() > 1 && !$destino, 422, 'Indica si deseas editar la ficha de mesa o la ficha para llevar.');
+            $editables = $destino
+                ? $detalles->filter(fn ($detalle) => ($detalle->destino_entrega ?? ($orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar')) === $destino)
+                : $detalles;
+            $idsConservar = collect($datos['detalle_ids_conservar'])->map(fn ($id) => (int) $id)->unique();
+            abort_if($idsConservar->diff($editables->pluck('id'))->isNotEmpty(), 422, 'La selección contiene productos que no pertenecen a esta ficha.');
+            $aEliminar = $editables->reject(fn ($detalle) => $idsConservar->contains((int) $detalle->id));
+            abort_if($aEliminar->isEmpty(), 422, 'No seleccionaste ningún producto para quitar.');
+            abort_if($detalles->count() === $aEliminar->count(), 422, 'Para quitar todos los productos, cancela el pedido completo.');
+
+            foreach ($aEliminar as $detalle) {
+                $snapshot = $this->snapshot($detalle);
+                $producto = Producto::lockForUpdate()->find($detalle->producto_id);
+                if ($producto?->maneja_stock && $producto->stock !== null) {
+                    $producto->increment('stock', (int) $detalle->cantidad);
+                    app(\App\Services\StockPreparadoService::class)->ajustarPorVenta($producto, -(int) $detalle->cantidad);
+                    $productoStocks[$producto->id] = (int) $producto->fresh()->stock;
+                }
+                foreach ($detalle->opciones as $opcionDetalle) {
+                    $opcion = ModificadorOpcion::lockForUpdate()->find($opcionDetalle->modificador_opcion_id);
+                    if ($opcion?->maneja_stock && $opcion->stock !== null) {
+                        $opcion->increment('stock', (int) $detalle->cantidad);
+                        $opcionStocks[$opcion->id] = (int) $opcion->fresh()->stock;
+                    }
+                }
+                HistorialCambioOrden::create([
+                    'orden_id' => $orden->id,
+                    'orden_detalle_id' => $detalle->id,
+                    'user_id' => $usuarioId,
+                    'producto_id' => $detalle->producto_id,
+                    'tipo_cambio' => 'detalle_eliminado',
+                    'cantidad_anterior' => $detalle->cantidad,
+                    'datos_anterior' => [...$snapshot, 'origen' => 'servicio_mesero'],
+                ]);
+                $detalle->delete();
+            }
+
+            $subtotal = OrdenDetalle::with('opciones')->where('orden_id', $orden->id)->get()->sum(
+                fn ($detalle) => ((float) $detalle->precio_unitario + (float) $detalle->opciones->sum('precio_extra')) * (int) $detalle->cantidad
+            );
+            $total = max(0, $subtotal - (float) $orden->descuento);
+            $pagado = (float) PagoOrden::where('id_orden', $orden->id)->sum('monto_pagado');
+            abort_if($pagado > $total, 422, 'No puedes quitar esos productos porque el pedido ya tiene un pago mayor al nuevo total. Corrígelo desde Caja.');
+            $orden->update([
+                'subtotal' => $subtotal,
+                'total' => $total,
+                'estado_pago' => $pagado <= 0 ? 'pendiente' : ($pagado < $total ? 'parcial' : 'completado'),
+                'version' => (int) $orden->version + 1,
+            ]);
+
+            return $orden->fresh();
+        });
+
+        $this->notificarCambio($resultado, 'edicion', $usuarioId, ' editó los productos de tu ficha #'.$resultado->numero_orden.'.');
+        $this->emitirStocks($productoStocks, $opcionStocks);
+
+        return response()->json(['message' => 'Cambios guardados. El stock de los productos quitados fue devuelto.', 'orden' => $this->detalle($resultado)]);
+    }
+
+    public function cancelar(Request $request, Orden $orden)
+    {
+        $datos = $request->validate(['motivo' => ['nullable', 'string', 'max:255']]);
+        $usuarioId = (int) auth('api')->id();
+        $productoStocks = [];
+        $opcionStocks = [];
+
+        $resultado = DB::transaction(function () use ($orden, $datos, $usuarioId, &$productoStocks, &$opcionStocks) {
+            $orden = Orden::lockForUpdate()->findOrFail($orden->id);
+            $this->asegurarEditablePorMesero($orden, $usuarioId);
+            abort_if($orden->estado === 'entregado', 422, 'El pedido ya fue entregado. Debes corregirlo desde Caja.');
+            $pagado = round((float) PagoOrden::where('id_orden', $orden->id)->sum('monto_pagado'), 2);
+            abort_if($pagado > 0, 422, 'El pedido ya tiene pagos registrados. Debes cancelarlo desde Caja para procesar la devolución.');
+
+            foreach (OrdenDetalle::with(['producto', 'opciones.modificadorOpcion'])->where('orden_id', $orden->id)->get() as $detalle) {
+                $producto = Producto::lockForUpdate()->find($detalle->producto_id);
+                if ($producto?->maneja_stock && $producto->stock !== null) {
+                    $producto->increment('stock', (int) $detalle->cantidad);
+                    app(\App\Services\StockPreparadoService::class)->ajustarPorVenta($producto, -(int) $detalle->cantidad);
+                    $productoStocks[$producto->id] = (int) $producto->fresh()->stock;
+                }
+                foreach ($detalle->opciones as $opcionDetalle) {
+                    $opcion = ModificadorOpcion::lockForUpdate()->find($opcionDetalle->modificador_opcion_id);
+                    if ($opcion?->maneja_stock && $opcion->stock !== null) {
+                        $opcion->increment('stock', (int) $detalle->cantidad);
+                        $opcionStocks[$opcion->id] = (int) $opcion->fresh()->stock;
+                    }
+                }
+            }
+
+            HistorialCambioOrden::create([
+                'orden_id' => $orden->id,
+                'user_id' => $usuarioId,
+                'tipo_cambio' => 'orden_cancelada',
+                'datos_anterior' => ['estado' => $orden->estado],
+                'datos_nuevo' => ['estado' => 'cancelado', 'motivo' => trim((string) ($datos['motivo'] ?? '')) ?: 'Cancelado desde Servicio', 'origen' => 'servicio_mesero'],
+            ]);
+            $orden->update(['estado' => 'cancelado', 'estado_pago' => 'completado', 'version' => (int) $orden->version + 1]);
+            return $orden->fresh();
+        });
+
+        $this->notificarCambio($resultado, 'cancelada', $usuarioId, ' canceló la ficha #'.$resultado->numero_orden.'.');
+        $this->emitirStocks($productoStocks, $opcionStocks);
+
+        return response()->json(['message' => 'Pedido cancelado. El stock fue devuelto.']);
+    }
+
     private function asegurarMesero(): void
     {
         abort_unless(mb_strtolower(auth('api')->user()?->role?->nombre ?? '') === 'mesero', 403, 'Esta operación requiere una sesión de Mesero.');
@@ -192,6 +319,34 @@ class OrdenAdicionalController extends Controller
         abort_if($orden->esPreordenProgramada(), 422, 'La preorden está pendiente de activación.');
         abort_unless($orden->tipo_flujo !== 'preorden' || $orden->estado_preorden === 'activada', 422, 'La preorden no está activa.');
         abort_if($orden->estado === 'cancelado', 422, 'La orden ya no admite adicionales.');
+    }
+
+    private function asegurarEditablePorMesero(Orden $orden, int $usuarioId): void
+    {
+        $this->asegurarModificable($orden);
+        $esResponsable = (int) $orden->user_id === $usuarioId
+            || (int) $orden->mesero_id === $usuarioId
+            || $orden->asignacionesServicio()->where('mesero_id', $usuarioId)->exists();
+        abort_unless($esResponsable, 403, 'Solo el mesero responsable puede editar o cancelar este pedido.');
+    }
+
+    private function notificarCambio(Orden $orden, string $accion, int $usuarioId, string $mensaje): void
+    {
+        try {
+            event(new OrdenCocinaActualizadaEvent($orden));
+            $evento = ServicioFichaActualizadaEvent::desdeOrden($orden, $accion);
+            $evento->actividad = ['user_id' => $usuarioId, 'mensaje' => auth('api')->user()?->name.$mensaje];
+            event($evento);
+        } catch (\Throwable $e) {
+            Log::warning('No se pudo notificar el cambio de la orden desde Servicio.', ['orden_id' => $orden->id, 'error' => $e->getMessage()]);
+        }
+    }
+
+    private function emitirStocks(array $productoStocks, array $opcionStocks): void
+    {
+        foreach ($productoStocks as $productoId => $stock) event(new StockActualizadoEvent((int) $productoId, (int) $stock));
+        foreach ($opcionStocks as $opcionId => $stock) event(new StockActualizadoEvent(null, (int) $stock, (int) $opcionId));
+        ReservaStockActualizadaEvent::dispatch(array_map('intval', array_keys($productoStocks)), array_map('intval', array_keys($opcionStocks)));
     }
 
     private function resumen(Orden $orden): array
@@ -210,7 +365,8 @@ class OrdenAdicionalController extends Controller
                 'id' => $detalle->id, 'cantidad' => $detalle->cantidad, 'producto' => $detalle->producto?->nombre,
                 'categoria' => $detalle->producto?->categoria?->parent?->nombre ?? $detalle->producto?->categoria?->nombre ?? 'Sin categoría',
                 'precio_unitario' => (float) $detalle->precio_unitario,
-                'nota' => $detalle->nota, 'opciones' => $detalle->opciones->pluck('modificadorOpcion.nombre')->filter()->values(),
+                'nota' => $detalle->nota, 'destino_entrega' => $detalle->destino_entrega,
+                'opciones' => $detalle->opciones->pluck('modificadorOpcion.nombre')->filter()->values(),
             ])->values()];
     }
 
