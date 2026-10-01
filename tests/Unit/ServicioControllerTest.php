@@ -495,6 +495,17 @@ class ServicioControllerTest extends TestCase
         $this->assertSame(['llevar'], collect($tableroMesaEntregada['mis_fichas'])->pluck('destino_entrega')->all());
         $this->assertSame(['mesa'], collect($tableroMesaEntregada['mis_entregadas'])->pluck('destino_entrega')->all());
 
+        // La pantalla anterior tampoco enviaba el destino al liberar. Debe
+        // liberar Llevar porque Mesa ya está entregada, sin tocar 5-A.
+        $controller->liberar($orden->fresh(), Request::create('/', 'POST'));
+        $this->assertDatabaseMissing('orden_servicio_asignaciones', [
+            'orden_id' => $orden->id, 'destino_entrega' => 'llevar',
+        ]);
+        $this->assertDatabaseHas('orden_servicio_asignaciones', [
+            'orden_id' => $orden->id, 'destino_entrega' => 'mesa',
+        ]);
+        $controller->tomar($orden->fresh(), Request::create('/', 'POST', ['destino_entrega' => 'llevar']));
+
         $controller->entregarCompleta($orden->fresh(), Request::create('/', 'POST', ['destino_entrega' => 'llevar']));
         $this->assertSame('servido', $llevar->fresh()->estado_cocina);
         $this->assertSame('entregado', $orden->fresh()->estado);

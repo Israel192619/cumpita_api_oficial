@@ -405,10 +405,10 @@ class ServicioController extends Controller
             'destino_entrega' => ['nullable', 'in:mesa,llevar'],
         ])['destino_entrega'] ?? null;
         [$orden, $destino] = DB::transaction(function () use ($orden, $mesero, $destinoSolicitado) {
-            $orden = Orden::with(['detalles', 'asignacionesServicio'])->lockForUpdate()->findOrFail($orden->id);
+            $orden = Orden::with(['detalles.historialCambios.user', 'asignacionesServicio'])->lockForUpdate()->findOrFail($orden->id);
             $this->asegurarOrdenOperativa($orden);
             abort_if(in_array($orden->estado, ['entregado', 'cancelado'], true), 422, 'La ficha ya no puede liberarse.');
-            $destino = $this->destinoFicha($orden, $destinoSolicitado);
+            $destino = $this->destinoFichaParaLiberar($orden, $destinoSolicitado, (int) $mesero->id);
             if ($this->esPedidoMixto($orden)) {
                 $asignacion = OrdenServicioAsignacion::where('orden_id', $orden->id)
                     ->where('destino_entrega', $destino)->lockForUpdate()->first();
@@ -841,6 +841,30 @@ class ServicioController extends Controller
         if ($disponibles->count() === 1) return (string) $disponibles->first();
 
         return $this->destinoFicha($orden, null);
+    }
+
+    private function destinoFichaParaLiberar(Orden $orden, ?string $destino, int $meseroId): string
+    {
+        if ($destino || !$this->esPedidoMixto($orden)) return $this->destinoFicha($orden, $destino);
+
+        $propios = $orden->asignacionesServicio
+            ->where('mesero_id', $meseroId)
+            ->pluck('destino_entrega')
+            ->filter()
+            ->unique()
+            ->values();
+        if ($propios->count() === 1) return (string) $propios->first();
+
+        $colaboracion = app(ServicioColaboracionService::class);
+        $activos = $propios->filter(function (string $destinoPropio) use ($orden, $colaboracion) {
+            $detalles = $orden->detalles->where('destino_entrega', $destinoPropio);
+            return $detalles->isNotEmpty() && $detalles->contains(
+                fn ($detalle) => empty($colaboracion->estado($detalle)['entregado_por_id'])
+            );
+        })->values();
+        if ($activos->count() === 1) return (string) $activos->first();
+
+        abort(422, 'Actualiza la pantalla para elegir si deseas liberar la ficha A o B.');
     }
 
     private function responsableFichaId(Orden $orden, string $destino): ?int
