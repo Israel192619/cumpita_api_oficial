@@ -159,6 +159,7 @@ Route::middleware('jwt')->group(function () {
         Route::patch('servicio/sesion/disponibilidad', [ServicioController::class, 'actualizarDisponibilidad']);
         Route::post('servicio/sesion/cerrar', [ServicioController::class, 'cerrarSesion']);
         Route::post('servicio/fichas/{orden}/tomar', [ServicioController::class, 'tomar']);
+        Route::post('servicio/fichas/{orden}/toque-cocina', [ServicioController::class, 'solicitarAtencionCocina']);
         Route::post('servicio/fichas/{orden}/apoyar', [ServicioController::class, 'apoyar']);
         Route::post('servicio/fichas/{orden}/liberar', [ServicioController::class, 'liberar']);
         Route::post('servicio/detalles/{detalle}/colaborar', [ServicioController::class, 'colaborar']);

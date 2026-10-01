@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Events\OrdenCocinaActualizadaEvent;
+use App\Events\AtencionCocinaSolicitadaEvent;
 use App\Events\ServicioSesionActualizadaEvent;
 use App\Events\ServicioFichaActualizadaEvent;
 use App\Models\HistorialCambioOrden;
@@ -18,6 +19,7 @@ use App\Services\ServicioTrabajoWebPushService;
 use App\Services\PreordenActivationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -162,6 +164,29 @@ class ServicioController extends Controller
         });
         $this->notificar($orden, 'tomada');
         return response()->json(['message' => 'Ficha tomada.', 'orden_id' => $orden->id, 'recomendacion' => $recomendacion]);
+    }
+
+    public function solicitarAtencionCocina(Request $request, Orden $orden)
+    {
+        $mesero = $this->meseroServicio();
+        $destino = $request->validate([
+            'destino_entrega' => ['required', 'in:mesa,llevar'],
+        ])['destino_entrega'];
+        $this->asegurarOrdenOperativa($orden);
+        abort_if(in_array($orden->estado, ['entregado', 'cancelado'], true), 422, 'La ficha ya está cerrada.');
+        abort_unless($orden->detalles()->where('destino_entrega', $destino)->exists(), 422, 'Esta parte del pedido ya no tiene productos.');
+
+        $clave = "servicio:toque-cocina:{$mesero->id}:{$orden->id}:{$destino}";
+        abort_unless(Cache::add($clave, true, now()->addSeconds(5)), 429, 'Espera unos segundos antes de volver a dar el toque.');
+
+        event(new AtencionCocinaSolicitadaEvent(
+            (int) $orden->id,
+            $destino,
+            (int) $mesero->id,
+            (string) $mesero->name,
+        ));
+
+        return response()->json(['message' => 'Toque enviado a Cocina y Parrilla.']);
     }
 
     public function apoyar(Request $request, Orden $orden, KdsEstacionService $kds)

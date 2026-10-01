@@ -4,6 +4,7 @@ namespace Tests\Unit;
 
 use App\Events\OrdenCocinaActualizadaEvent;
 use App\Events\OrdenCreadaEvent;
+use App\Events\AtencionCocinaSolicitadaEvent;
 use App\Events\ServicioSesionActualizadaEvent;
 use App\Models\Orden;
 use Illuminate\Contracts\Broadcasting\ShouldBroadcastNow;
@@ -54,6 +55,18 @@ class OrdenBroadcastPayloadTest extends TestCase
         $payload = (new OrdenCocinaActualizadaEvent($orden, [], 'kds', $detalles))->broadcastWith();
         $this->assertSame($detalles, $payload['detalles']);
         $this->assertSame('kds', $payload['origen']);
+    }
+
+    public function test_toque_de_servicio_identifica_la_ficha_virtual_y_al_mesero(): void
+    {
+        $evento = new AtencionCocinaSolicitadaEvent(5, 'mesa', 7, 'Marco');
+        $this->assertSame([
+            'orden_id' => 5,
+            'destino_entrega' => 'mesa',
+            'solicitado_por_id' => 7,
+            'solicitado_por' => 'Marco',
+        ], $evento->broadcastWith());
+        $this->assertInstanceOf(ShouldBroadcastNow::class, $evento);
     }
 
 }

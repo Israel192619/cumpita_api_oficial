@@ -3,6 +3,7 @@
 namespace Tests\Unit;
 
 use App\Events\OrdenCocinaActualizadaEvent;
+use App\Events\AtencionCocinaSolicitadaEvent;
 use App\Events\ServicioSesionActualizadaEvent;
 use App\Events\ServicioFichaActualizadaEvent;
 use App\Http\Controllers\Auth\AuthController;
@@ -113,7 +114,7 @@ class ServicioControllerTest extends TestCase
             $table->unique(['orden_id', 'destino_entrega']);
         });
 
-        Event::fake([OrdenCocinaActualizadaEvent::class, ServicioSesionActualizadaEvent::class, ServicioFichaActualizadaEvent::class]);
+        Event::fake([AtencionCocinaSolicitadaEvent::class, OrdenCocinaActualizadaEvent::class, ServicioSesionActualizadaEvent::class, ServicioFichaActualizadaEvent::class]);
         Cache::flush();
     }
 
@@ -145,6 +146,30 @@ class ServicioControllerTest extends TestCase
         }
 
         $this->assertSame($meseroA->id, $orden->fresh()->mesero_id);
+    }
+
+    public function test_mesero_puede_dar_un_toque_a_la_ficha_correcta_en_cocina(): void
+    {
+        [$mesero] = $this->meseros();
+        $orden = Orden::create(['user_id' => $mesero->id, 'numero_orden' => 124, 'estado' => 'preparando']);
+        $producto = Producto::create(['nombre' => 'Pollo', 'estacion_id' => 2]);
+        OrdenDetalle::create([
+            'orden_id' => $orden->id, 'producto_id' => $producto->id, 'estacion_id' => 2,
+            'precio_unitario' => 17, 'destino_entrega' => 'mesa',
+        ]);
+        $this->autenticarServicio($mesero);
+
+        $respuesta = (new ServicioController())->solicitarAtencionCocina(
+            Request::create('/', 'POST', ['destino_entrega' => 'mesa']),
+            $orden,
+        );
+
+        $this->assertSame(200, $respuesta->status());
+        Event::assertDispatched(AtencionCocinaSolicitadaEvent::class, fn ($evento) =>
+            $evento->ordenId === $orden->id
+            && $evento->destinoEntrega === 'mesa'
+            && $evento->solicitadoPorId === $mesero->id
+        );
     }
 
     public function test_mesero_puede_tomar_una_tercera_ficha_con_recomendacion(): void
