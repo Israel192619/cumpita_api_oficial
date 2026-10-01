@@ -108,7 +108,7 @@ class ServicioController extends Controller
         $destinoSolicitado = $request?->validate([
             'destino_entrega' => ['nullable', 'in:mesa,llevar'],
         ])['destino_entrega'] ?? null;
-        [$orden, $recomendacion] = DB::transaction(function () use ($orden, $mesero, $destinoSolicitado) {
+        [$orden, $recomendacion, $destino] = DB::transaction(function () use ($orden, $mesero, $destinoSolicitado) {
             // Bloquear al usuario primero serializa dos tomas simultáneas de fichas distintas.
             DB::table('users')->where('id', $mesero->id)->lockForUpdate()->first();
             $orden = Orden::with(['detalles', 'asignacionesServicio'])->lockForUpdate()->findOrFail($orden->id);
@@ -119,7 +119,7 @@ class ServicioController extends Controller
                 $asignacion = OrdenServicioAsignacion::where('orden_id', $orden->id)
                     ->where('destino_entrega', $destino)->lockForUpdate()->first();
                 abort_if($asignacion && $asignacion->mesero_id !== $mesero->id, 409, 'Otro mesero ya tomó esta ficha.');
-                if ($asignacion?->mesero_id === $mesero->id) return [$orden, null];
+                if ($asignacion?->mesero_id === $mesero->id) return [$orden, null, $destino];
 
                 $detallesGrupo = $orden->detalles->where('destino_entrega', $destino);
                 abort_if($detallesGrupo->isEmpty(), 422, 'Esta parte del pedido ya no tiene productos.');
@@ -142,10 +142,10 @@ class ServicioController extends Controller
                 $recomendacion = $activas > self::MAX_FICHAS_POR_MESERO
                     ? 'Recomendación: atiende solo 2 fichas a la vez para trabajar con mayor rapidez.'
                     : null;
-                return [$orden, $recomendacion];
+                return [$orden, $recomendacion, $destino];
             }
             abort_if($orden->mesero_id && $orden->mesero_id !== $mesero->id, 409, 'Otro mesero ya tomó esta ficha.');
-            if ($orden->mesero_id === $mesero->id) return [$orden, null];
+            if ($orden->mesero_id === $mesero->id) return [$orden, null, $destino];
             $detalleEnCamino = OrdenDetalle::with('historialCambios.user')->where('orden_id', $orden->id)->get()
                 ->first(fn ($detalle) => app(ServicioColaboracionService::class)->estado($detalle)['es_apoyo']);
             if ($detalleEnCamino) {
@@ -160,9 +160,9 @@ class ServicioController extends Controller
             $recomendacion = $activas >= self::MAX_FICHAS_POR_MESERO
                 ? 'Recomendación: atiende solo 2 fichas a la vez para trabajar con mayor rapidez.'
                 : null;
-            return [$orden, $recomendacion];
+            return [$orden, $recomendacion, $destino];
         });
-        $this->notificar($orden, 'tomada');
+        $this->notificar($orden, 'tomada', null, null, $destino);
         return response()->json(['message' => 'Ficha tomada.', 'orden_id' => $orden->id, 'recomendacion' => $recomendacion]);
     }
 
@@ -257,7 +257,7 @@ class ServicioController extends Controller
             return $orden;
         });
 
-        $this->notificarTrasRespuesta($orden, $accion === 'entregar' ? 'entregada' : 'apoyo');
+        $this->notificarTrasRespuesta($orden, $accion === 'entregar' ? 'entregada' : 'apoyo', $destino);
         return response()->json([
             'message' => $accion === 'llevar' ? 'Ficha reservada para apoyo.' : ($accion === 'cancelar' ? 'Apoyo liberado.' : 'Pedido entregado.'),
             'orden_id' => $orden->id,
@@ -404,7 +404,7 @@ class ServicioController extends Controller
         $destinoSolicitado = $request?->validate([
             'destino_entrega' => ['nullable', 'in:mesa,llevar'],
         ])['destino_entrega'] ?? null;
-        $orden = DB::transaction(function () use ($orden, $mesero, $destinoSolicitado) {
+        [$orden, $destino] = DB::transaction(function () use ($orden, $mesero, $destinoSolicitado) {
             $orden = Orden::with(['detalles', 'asignacionesServicio'])->lockForUpdate()->findOrFail($orden->id);
             $this->asegurarOrdenOperativa($orden);
             abort_if(in_array($orden->estado, ['entregado', 'cancelado'], true), 422, 'La ficha ya no puede liberarse.');
@@ -414,16 +414,16 @@ class ServicioController extends Controller
                     ->where('destino_entrega', $destino)->lockForUpdate()->first();
                 abort_unless($asignacion?->mesero_id === $mesero->id, 403, 'Esta ficha no está asignada al usuario.');
                 $asignacion->delete();
-                return $orden;
+                return [$orden, $destino];
             }
             abort_unless($orden->mesero_id === $mesero->id, 403, 'Esta ficha no está asignada al usuario.');
             $this->registrarLiberacion($orden, $mesero->id, 'liberacion_manual');
             $orden->update(['mesero_id' => null, 'tomada_en' => null]);
-            return $orden;
+            return [$orden, $destino];
         });
         $asignacion = app(ServicioAsignacionAutomaticaService::class);
         $asignacion->pausarMesero($mesero->id);
-        $this->notificar($orden, 'liberada');
+        $this->notificar($orden, 'liberada', null, null, $destino);
         app()->terminating(fn () => app(ServicioTrabajoWebPushService::class)->syncForUser((int) $mesero->id));
         $this->notificarAsignaciones($asignacion->reasignarDisponibles());
         return response()->json(['message' => 'Ficha liberada.', 'orden_id' => $orden->id]);
@@ -589,7 +589,7 @@ class ServicioController extends Controller
                 ->registrarYAsignar($mesero, $this->sessionIdActual($mesero))
         );
         // La entrega ya quedó confirmada: responder antes de contactar Reverb.
-        app()->terminating(fn () => $this->notificar($orden, 'entregada'));
+        app()->terminating(fn () => $this->notificar($orden, 'entregada', null, null, $destino));
         return response()->json([
             'message' => $incluirCubiertos ? 'Productos, cubiertos y pedido entregados.' : 'Pedido entregado.',
             'orden_id' => $orden->id,
@@ -908,16 +908,16 @@ class ServicioController extends Controller
         foreach ($ordenes as $orden) $this->notificar($orden, 'tomada');
     }
 
-    private function notificarTrasRespuesta(Orden $orden, string $accion): void
+    private function notificarTrasRespuesta(Orden $orden, string $accion, ?string $destino = null): void
     {
         $actorId = auth('api')->id();
         $actorNombre = auth('api')->user()?->name;
         if (app()->runningUnitTests()) {
-            $this->notificar($orden, $accion, $actorId, $actorNombre);
+            $this->notificar($orden, $accion, $actorId, $actorNombre, $destino);
             return;
         }
 
-        app()->terminating(fn () => $this->notificar($orden, $accion, $actorId, $actorNombre));
+        app()->terminating(fn () => $this->notificar($orden, $accion, $actorId, $actorNombre, $destino));
     }
 
     private function notificar(
@@ -925,22 +925,24 @@ class ServicioController extends Controller
         string $accion = 'actualizada',
         ?int $actorId = null,
         ?string $actorNombre = null,
+        ?string $destino = null,
     ): void
     {
         try {
             $ficha = null;
-            if (in_array($accion, ['liberada', 'colaboracion', 'cubiertos'], true)) {
+            if ($destino || in_array($accion, ['liberada', 'colaboracion', 'cubiertos'], true)) {
                 $orden->load([
                     'mesa:id,numero', 'cliente', 'detalles.producto:id,nombre,categoria_id', 'detalles.producto.categoria:id,nombre,parent_id', 'detalles.producto.categoria.parent:id,nombre',
                     'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,color_fondo,estacion_id',
                     'detalles.estadosEstacion', 'detalles.historialCambios.user:id,name',
                     'mesero:id,name',
+                    'asignacionesServicio.mesero:id,name',
                     'pagos:id,id_orden,monto_pagado', 'deliveryCambioPreparadoPor:id,name',
                 ]);
                 $fichas = $this->fichasDeOrden($orden);
-                $ficha = $fichas->count() === 1 ? $fichas->first() : null;
+                $ficha = $destino ? $fichas->firstWhere('destino_entrega', $destino) : ($fichas->count() === 1 ? $fichas->first() : null);
             }
-            $evento = ServicioFichaActualizadaEvent::desdeOrden($orden, $accion, $ficha);
+            $evento = ServicioFichaActualizadaEvent::desdeOrden($orden, $accion, $ficha, $destino);
             if ($accion === 'colaboracion') {
                 $actorId ??= auth('api')->id();
                 $actorNombre ??= auth('api')->user()?->name;

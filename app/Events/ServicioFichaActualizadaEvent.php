@@ -19,11 +19,13 @@ class ServicioFichaActualizadaEvent implements ShouldBroadcastNow
         public ?int $meseroId,
         public ?array $ficha = null,
         public ?array $actividad = null,
+        public ?string $destinoEntrega = null,
     ) {}
 
-    public static function desdeOrden(Orden $orden, string $accion, ?array $ficha = null): self
+    public static function desdeOrden(Orden $orden, string $accion, ?array $ficha = null, ?string $destinoEntrega = null): self
     {
-        return new self((int) $orden->id, $accion, $orden->mesero_id ? (int) $orden->mesero_id : null, $ficha);
+        $meseroId = $ficha['mesero_id'] ?? ($orden->mesero_id ? (int) $orden->mesero_id : null);
+        return new self((int) $orden->id, $accion, $meseroId, $ficha, null, $destinoEntrega);
     }
 
     public function broadcastOn(): array
@@ -44,6 +46,7 @@ class ServicioFichaActualizadaEvent implements ShouldBroadcastNow
             'mesero_id' => $this->meseroId,
             'ficha' => $this->ficha,
             'actividad' => $this->actividad,
+            'destino_entrega' => $this->destinoEntrega,
         ];
     }
 }

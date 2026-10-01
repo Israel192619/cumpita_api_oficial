@@ -6,6 +6,7 @@ use App\Events\OrdenCocinaActualizadaEvent;
 use App\Events\OrdenCreadaEvent;
 use App\Events\AtencionCocinaSolicitadaEvent;
 use App\Events\ServicioSesionActualizadaEvent;
+use App\Events\ServicioFichaActualizadaEvent;
 use App\Models\Orden;
 use Illuminate\Contracts\Broadcasting\ShouldBroadcastNow;
 use PHPUnit\Framework\TestCase;
@@ -67,6 +68,22 @@ class OrdenBroadcastPayloadTest extends TestCase
             'solicitado_por' => 'Marco',
         ], $evento->broadcastWith());
         $this->assertInstanceOf(ShouldBroadcastNow::class, $evento);
+    }
+
+    public function test_actualizacion_de_servicio_identifica_la_mitad_del_pedido_mixto(): void
+    {
+        $orden = new Orden();
+        $orden->id = 5;
+        $evento = ServicioFichaActualizadaEvent::desdeOrden(
+            $orden,
+            'tomada',
+            ['id' => 5, 'ficha_clave' => '5-llevar', 'mesero_id' => 7],
+            'llevar',
+        );
+
+        $this->assertSame(7, $evento->meseroId);
+        $this->assertSame('llevar', $evento->broadcastWith()['destino_entrega']);
+        $this->assertSame('5-llevar', $evento->broadcastWith()['ficha']['ficha_clave']);
     }
 
 }
