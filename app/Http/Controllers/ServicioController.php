@@ -114,7 +114,7 @@ class ServicioController extends Controller
             $orden = Orden::with(['detalles', 'asignacionesServicio'])->lockForUpdate()->findOrFail($orden->id);
             $this->asegurarOrdenOperativa($orden);
             abort_if(in_array($orden->estado, ['entregado', 'cancelado'], true), 422, 'La ficha ya no está disponible.');
-            $destino = $this->destinoFicha($orden, $destinoSolicitado);
+            $destino = $this->destinoFichaParaTomar($orden, $destinoSolicitado);
             if ($this->esPedidoMixto($orden)) {
                 $asignacion = OrdenServicioAsignacion::where('orden_id', $orden->id)
                     ->where('destino_entrega', $destino)->lockForUpdate()->first();
@@ -826,6 +826,21 @@ class ServicioController extends Controller
     private function destinoFicha(Orden $orden, ?string $destino): string
     {
         return $destino ?? ($orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar');
+    }
+
+    private function destinoFichaParaTomar(Orden $orden, ?string $destino): string
+    {
+        if ($destino || !$this->esPedidoMixto($orden)) return $this->destinoFicha($orden, $destino);
+
+        // Compatibilidad con teléfonos que todavía conservan la versión anterior:
+        // esa pantalla enviaba únicamente el id del pedido. Si una de las dos
+        // fichas ya está tomada, la intención solo puede ser tomar la restante.
+        $destinos = $orden->detalles->pluck('destino_entrega')->filter()->unique();
+        $asignados = $orden->asignacionesServicio->pluck('destino_entrega')->filter()->unique();
+        $disponibles = $destinos->diff($asignados)->values();
+        if ($disponibles->count() === 1) return (string) $disponibles->first();
+
+        return $this->destinoFicha($orden, null);
     }
 
     private function responsableFichaId(Orden $orden, string $destino): ?int

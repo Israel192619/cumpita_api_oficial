@@ -477,7 +477,9 @@ class ServicioControllerTest extends TestCase
         $this->autenticarServicio($mesero);
         $controller = new ServicioController();
         $controller->tomar($orden, Request::create('/', 'POST', ['destino_entrega' => 'mesa']));
-        $controller->tomar($orden->fresh(), Request::create('/', 'POST', ['destino_entrega' => 'llevar']));
+        // Una versión anterior del celular no enviaba el destino. Como Mesa ya
+        // está ocupada, el servidor debe reconocer que se está tomando Llevar.
+        $controller->tomar($orden->fresh(), Request::create('/', 'POST'));
 
         $mesa->estadosEstacion()->update(['estado' => 'servido', 'fecha_servido' => now()]);
         $mesa->update(['estado_cocina' => 'servido', 'fecha_servido' => now()]);
