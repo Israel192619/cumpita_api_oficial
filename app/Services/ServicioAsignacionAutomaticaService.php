@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\HistorialCambioOrden;
 use App\Models\Orden;
+use App\Models\OrdenServicioAsignacion;
 use App\Models\User;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
@@ -115,18 +116,12 @@ class ServicioAsignacionAutomaticaService
         return DB::transaction(function () use ($meseros, $fecha) {
             DB::table('users')->whereIn('id', $meseros->pluck('id'))->orderBy('id')->lockForUpdate()->get(['id']);
 
-            $cargas = Orden::query()->operativas()->deFechaOperativa($fecha)
-                ->whereIn('mesero_id', $meseros->pluck('id'))
-                ->whereNotIn('estado', ['entregado', 'cancelado'])
-                ->selectRaw('mesero_id, COUNT(*) as cantidad')
-                ->groupBy('mesero_id')->pluck('cantidad', 'mesero_id')
-                ->map(fn ($cantidad) => (int) $cantidad)->all();
+            $cargas = [];
             foreach ($meseros as $mesero) $cargas[$mesero->id] ??= 0;
 
             $pendientes = Orden::query()
-                ->with('detalles.historialCambios.user:id,name')
+                ->with(['detalles.historialCambios.user:id,name', 'asignacionesServicio'])
                 ->operativas()->deFechaOperativa($fecha)
-                ->whereNull('mesero_id')
                 ->whereNotIn('estado', ['entregado', 'cancelado'])
                 ->orderByRaw("CASE WHEN tipo_flujo = 'preorden' AND estado_preorden = 'activada' THEN 0 ELSE 1 END")
                 ->orderBy('created_at')->orderBy('id')
@@ -135,31 +130,68 @@ class ServicioAsignacionAutomaticaService
             $asignadas = collect();
             $colaboracion = app(ServicioColaboracionService::class);
             foreach ($pendientes as $orden) {
-                if ($orden->detalles->contains(fn ($detalle) => $colaboracion->estado($detalle)['es_apoyo'])) continue;
-
-                $mesero = $meseros
-                    ->filter(fn ($item) => $cargas[$item->id] < self::MAX_FICHAS_AUTOMATICAS)
-                    ->sortBy(fn ($item) => sprintf('%05d-%010d', $cargas[$item->id], $item->id))
-                    ->first();
-                if (!$mesero) break;
-
-                $orden->update(['mesero_id' => $mesero->id, 'tomada_en' => now()]);
-                HistorialCambioOrden::create([
-                    'orden_id' => $orden->id,
-                    'user_id' => $mesero->id,
-                    'tipo_cambio' => 'estado_cambiado',
-                    'datos_anterior' => ['mesero_id' => null, 'tomada_en' => null],
-                    'datos_nuevo' => [
-                        'mesero_id' => $mesero->id,
-                        'tomada_en' => $orden->tomada_en,
-                        'accion' => 'asignacion_automatica',
-                    ],
-                ]);
-                $cargas[$mesero->id]++;
-                $asignadas->push($orden);
+                $destinos = $orden->detalles->pluck('destino_entrega')->unique()->values();
+                if ($destinos->isEmpty()) $destinos = collect([$orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar']);
+                if ($destinos->count() > 1) {
+                    foreach ($orden->asignacionesServicio as $asignacion) {
+                        if (isset($cargas[$asignacion->mesero_id])) $cargas[$asignacion->mesero_id]++;
+                    }
+                } elseif ($orden->mesero_id && isset($cargas[$orden->mesero_id])) {
+                    $cargas[$orden->mesero_id]++;
+                }
             }
 
-            return $asignadas;
+            foreach ($pendientes as $orden) {
+                $destinos = $orden->detalles->pluck('destino_entrega')->unique()->values();
+                if ($destinos->isEmpty()) $destinos = collect([$orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar']);
+                $esMixta = $destinos->count() > 1;
+                if ($esMixta && $orden->mesero_id) {
+                    // El campo global antiguo no debe unir las dos fichas virtuales.
+                    $orden->update(['mesero_id' => null, 'tomada_en' => null]);
+                }
+                foreach ($destinos as $destino) {
+                    $detallesGrupo = $orden->detalles->where('destino_entrega', $destino);
+                    if ($detallesGrupo->isNotEmpty() && $detallesGrupo->every(
+                        fn ($detalle) => !empty($colaboracion->estado($detalle)['entregado_por_id'])
+                    )) continue;
+                    if ($detallesGrupo->contains(fn ($detalle) => $colaboracion->estado($detalle)['es_apoyo'])) continue;
+                    if ($esMixta && $orden->asignacionesServicio->contains('destino_entrega', $destino)) continue;
+                    if (!$esMixta && $orden->mesero_id) continue;
+
+                    $mesero = $meseros
+                        ->filter(fn ($item) => $cargas[$item->id] < self::MAX_FICHAS_AUTOMATICAS)
+                        ->sortBy(fn ($item) => sprintf('%05d-%010d', $cargas[$item->id], $item->id))
+                        ->first();
+                    if (!$mesero) break 2;
+
+                    if ($esMixta) {
+                        OrdenServicioAsignacion::create([
+                            'orden_id' => $orden->id,
+                            'destino_entrega' => $destino,
+                            'mesero_id' => $mesero->id,
+                            'tomada_en' => now(),
+                        ]);
+                    } else {
+                        $orden->update(['mesero_id' => $mesero->id, 'tomada_en' => now()]);
+                    }
+                    HistorialCambioOrden::create([
+                        'orden_id' => $orden->id,
+                        'user_id' => $mesero->id,
+                        'tipo_cambio' => 'estado_cambiado',
+                        'datos_anterior' => ['mesero_id' => null, 'tomada_en' => null],
+                        'datos_nuevo' => [
+                            'mesero_id' => $mesero->id,
+                            'tomada_en' => now(),
+                            'destino_entrega' => $destino,
+                            'accion' => 'asignacion_automatica',
+                        ],
+                    ]);
+                    $cargas[$mesero->id]++;
+                    $asignadas->push($orden);
+                }
+            }
+
+            return $asignadas->unique('id')->values();
         });
     }
 

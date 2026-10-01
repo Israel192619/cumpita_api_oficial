@@ -107,6 +107,11 @@ class ServicioControllerTest extends TestCase
             $table->integer('cantidad_nueva')->nullable(); $table->json('datos_anterior')->nullable();
             $table->json('datos_nuevo')->nullable(); $table->timestamps();
         });
+        Schema::create('orden_servicio_asignaciones', function (Blueprint $table) {
+            $table->id(); $table->unsignedBigInteger('orden_id'); $table->string('destino_entrega');
+            $table->unsignedBigInteger('mesero_id'); $table->timestamp('tomada_en')->nullable(); $table->timestamps();
+            $table->unique(['orden_id', 'destino_entrega']);
+        });
 
         Event::fake([OrdenCocinaActualizadaEvent::class, ServicioSesionActualizadaEvent::class, ServicioFichaActualizadaEvent::class]);
         Cache::flush();
@@ -114,7 +119,7 @@ class ServicioControllerTest extends TestCase
 
     protected function tearDown(): void
     {
-        foreach (['historial_cambios_orden', 'orden_detalle_estaciones', 'orden_detalle_opciones', 'orden_detalles', 'modificador_opciones',
+        foreach (['orden_servicio_asignaciones', 'historial_cambios_orden', 'orden_detalle_estaciones', 'orden_detalle_opciones', 'orden_detalles', 'modificador_opciones',
             'modificadores', 'productos', 'pagos_ordenes', 'ordenes', 'perfil_usuarios', 'users', 'estaciones_trabajo', 'roles'] as $table) {
             Schema::dropIfExists($table);
         }
@@ -446,6 +451,8 @@ class ServicioControllerTest extends TestCase
         ]);
         $this->autenticarServicio($mesero);
         $controller = new ServicioController();
+        $controller->tomar($orden, Request::create('/', 'POST', ['destino_entrega' => 'mesa']));
+        $controller->tomar($orden->fresh(), Request::create('/', 'POST', ['destino_entrega' => 'llevar']));
 
         $mesa->estadosEstacion()->update(['estado' => 'servido', 'fecha_servido' => now()]);
         $mesa->update(['estado_cocina' => 'servido', 'fecha_servido' => now()]);
@@ -464,6 +471,53 @@ class ServicioControllerTest extends TestCase
         $controller->entregarCompleta($orden->fresh(), Request::create('/', 'POST', ['destino_entrega' => 'llevar']));
         $this->assertSame('servido', $llevar->fresh()->estado_cocina);
         $this->assertSame('entregado', $orden->fresh()->estado);
+    }
+
+    public function test_fichas_mixtas_se_toman_y_se_ayudan_de_forma_independiente(): void
+    {
+        [$meseroA, $meseroB] = $this->meseros();
+        $orden = Orden::create([
+            'user_id' => $meseroA->id, 'numero_orden' => 132,
+            'estado' => 'preparando', 'tipo_orden' => 'dine-in',
+        ]);
+        $producto = Producto::create(['nombre' => 'Sopa', 'estacion_id' => 2]);
+        $mesa = OrdenDetalle::create([
+            'orden_id' => $orden->id, 'producto_id' => $producto->id, 'estacion_id' => 2,
+            'precio_unitario' => 10, 'destino_entrega' => 'mesa',
+        ]);
+        OrdenDetalle::create([
+            'orden_id' => $orden->id, 'producto_id' => $producto->id, 'estacion_id' => 2,
+            'precio_unitario' => 10, 'destino_entrega' => 'llevar',
+        ]);
+        $controller = new ServicioController();
+
+        $this->autenticarServicio($meseroA);
+        $controller->tomar($orden, Request::create('/', 'POST', ['destino_entrega' => 'mesa']));
+        $this->assertDatabaseHas('orden_servicio_asignaciones', [
+            'orden_id' => $orden->id, 'destino_entrega' => 'mesa', 'mesero_id' => $meseroA->id,
+        ]);
+        $this->assertDatabaseMissing('orden_servicio_asignaciones', [
+            'orden_id' => $orden->id, 'destino_entrega' => 'llevar',
+        ]);
+
+        $this->autenticarServicio($meseroB);
+        $controller->tomar($orden->fresh(), Request::create('/', 'POST', ['destino_entrega' => 'llevar']));
+        $this->assertDatabaseHas('orden_servicio_asignaciones', [
+            'orden_id' => $orden->id, 'destino_entrega' => 'llevar', 'mesero_id' => $meseroB->id,
+        ]);
+
+        // Terminar en Cocina no equivale a entregar: una ficha liberada aún admite apoyo.
+        \DB::table('orden_servicio_asignaciones')->where('orden_id', $orden->id)
+            ->where('destino_entrega', 'mesa')->delete();
+        app(KdsEstacionService::class)->sincronizarDetalle($mesa);
+        $mesa->estadosEstacion()->update(['estado' => 'servido', 'fecha_servido' => now()]);
+        $mesa->update(['estado_cocina' => 'servido', 'fecha_servido' => now()]);
+        $respuesta = $controller->apoyar(
+            Request::create('/', 'POST', ['accion' => 'llevar', 'destino_entrega' => 'mesa']),
+            $orden->fresh(),
+            app(KdsEstacionService::class),
+        );
+        $this->assertSame(200, $respuesta->status());
     }
 
     public function test_desmarcar_servido_restaura_el_estado_previo_de_cada_estacion(): void

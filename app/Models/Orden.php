@@ -100,6 +100,11 @@ class Orden extends Model
         return $this->belongsTo(User::class, 'mesero_id');
     }
 
+    public function asignacionesServicio()
+    {
+        return $this->hasMany(OrdenServicioAsignacion::class, 'orden_id');
+    }
+
     public function deliveryCambioPreparadoPor()
     {
         return $this->belongsTo(User::class, 'delivery_cambio_preparado_por');
