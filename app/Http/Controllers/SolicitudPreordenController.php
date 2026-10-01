@@ -140,7 +140,15 @@ class SolicitudPreordenController extends Controller
             foreach ($data['items'] as $item) {
                 $producto = $productos->get($item['producto_id']);
                 foreach (range(1, (int) $item['cantidad']) as $_) {
-                    $detalle = OrdenDetalle::create(['orden_id' => $orden->id, 'producto_id' => $producto->id, 'estacion_id' => $producto->estacion_id, 'cantidad' => 1, 'precio_unitario' => $producto->precio, 'nota' => $item['nota'] ?? null]);
+                    $detalle = OrdenDetalle::create([
+                        'orden_id' => $orden->id,
+                        'producto_id' => $producto->id,
+                        'estacion_id' => $producto->estacion_id,
+                        'cantidad' => 1,
+                        'precio_unitario' => $producto->precio,
+                        'nota' => $item['nota'] ?? null,
+                        'destino_entrega' => $data['tipo_orden'] === 'dine-in' ? 'mesa' : 'llevar',
+                    ]);
                     foreach ($item['modificador_opcion_ids'] ?? [] as $id) {
                         OrdenDetalleOpcion::create(['orden_detalle_id' => $detalle->id, 'modificador_opcion_id' => $id, 'precio_extra' => $opciones->get($id)->precio_extra]);
                     }

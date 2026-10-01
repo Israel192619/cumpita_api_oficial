@@ -88,6 +88,7 @@ class ServicioControllerTest extends TestCase
             $table->id(); $table->unsignedBigInteger('orden_id'); $table->unsignedBigInteger('producto_id');
             $table->unsignedBigInteger('estacion_id'); $table->integer('cantidad')->default(1);
             $table->decimal('precio_unitario')->default(0); $table->string('estado_cocina')->default('pendiente');
+            $table->string('destino_entrega')->default('mesa');
             $table->text('nota')->nullable(); $table->timestamp('fecha_servido')->nullable(); $table->timestamps();
         });
         Schema::create('orden_detalle_opciones', function (Blueprint $table) {
@@ -425,6 +426,35 @@ class ServicioControllerTest extends TestCase
         ]);
         $this->assertSame('entregar', HistorialCambioOrden::latest('id')->firstOrFail()->datos_nuevo['accion']);
         $this->assertSame('pendiente', HistorialCambioOrden::latest('id')->firstOrFail()->datos_anterior['estado_cocina']);
+    }
+
+    public function test_entrega_de_una_ficha_mixta_no_cierra_la_otra_parte(): void
+    {
+        [$mesero] = $this->meseros();
+        $orden = Orden::create([
+            'user_id' => $mesero->id, 'mesero_id' => $mesero->id, 'numero_orden' => 131,
+            'estado' => 'preparando', 'tipo_orden' => 'dine-in', 'tomada_en' => now(),
+        ]);
+        $producto = Producto::create(['nombre' => 'Pescado', 'estacion_id' => 2]);
+        $mesa = OrdenDetalle::create([
+            'orden_id' => $orden->id, 'producto_id' => $producto->id, 'estacion_id' => 2,
+            'precio_unitario' => 50, 'destino_entrega' => 'mesa',
+        ]);
+        $llevar = OrdenDetalle::create([
+            'orden_id' => $orden->id, 'producto_id' => $producto->id, 'estacion_id' => 2,
+            'precio_unitario' => 50, 'destino_entrega' => 'llevar',
+        ]);
+        $this->autenticarServicio($mesero);
+        $controller = new ServicioController();
+
+        $controller->entregarCompleta($orden, Request::create('/', 'POST', ['destino_entrega' => 'mesa']));
+        $this->assertSame('servido', $mesa->fresh()->estado_cocina);
+        $this->assertNotSame('servido', $llevar->fresh()->estado_cocina);
+        $this->assertNotSame('entregado', $orden->fresh()->estado);
+
+        $controller->entregarCompleta($orden->fresh(), Request::create('/', 'POST', ['destino_entrega' => 'llevar']));
+        $this->assertSame('servido', $llevar->fresh()->estado_cocina);
+        $this->assertSame('entregado', $orden->fresh()->estado);
     }
 
     public function test_desmarcar_servido_restaura_el_estado_previo_de_cada_estacion(): void

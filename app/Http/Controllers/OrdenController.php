@@ -164,6 +164,7 @@ class OrdenController extends Controller
             'items.*.cantidad' => 'required|integer|min:1',
             'items.*.precio_unitario' => 'required|numeric|min:0',
             'items.*.nota' => 'nullable|string|max:255',
+            'items.*.destino_entrega' => 'nullable|in:mesa,llevar',
             'items.*.combinacion_id' => 'nullable|integer|exists:producto_combinaciones,id',
             'items.*.modificadores' => 'nullable|array',
             'items.*.modificadores.*.modificador_opcion_id' => 'required_with:items.*.modificadores|exists:modificador_opciones,id',
@@ -304,6 +305,9 @@ class OrdenController extends Controller
                         'cantidad' => 1,
                         'precio_unitario' => $item['precio_unitario'],
                         'nota' => $item['nota'] ?? null,
+                        'destino_entrega' => ($request->tipo_orden ?? 'dine-in') === 'dine-in'
+                            ? ($item['destino_entrega'] ?? 'mesa')
+                            : 'llevar',
                         'estado_cocina' => 'pendiente',
                     ]);
 
@@ -481,6 +485,7 @@ class OrdenController extends Controller
             'items.*.cantidad' => 'required_with:items|integer|min:1',
             'items.*.precio_unitario' => 'required_with:items|numeric|min:0',
             'items.*.nota' => 'nullable|string|max:255',
+            'items.*.destino_entrega' => 'nullable|in:mesa,llevar',
             'items.*.combinacion_id' => 'nullable|integer|exists:producto_combinaciones,id',
             'items.*.modificadores' => 'nullable|array',
             'items.*.modificadores.*.modificador_opcion_id' => 'required_with:items.*.modificadores|exists:modificador_opciones,id',
@@ -948,7 +953,8 @@ class OrdenController extends Controller
                     || $detalle->producto_combinacion_id !== $combinacion?->id
                     || ($detalle->combinacion_nombre ?? null) !== ($combinacion?->nombre ?? null)
                     || (float) $detalle->precio_unitario !== (float) $item['precio_unitario']
-                    || ($detalle->nota ?? null) !== ($item['nota'] ?? null);
+                    || ($detalle->nota ?? null) !== ($item['nota'] ?? null)
+                    || ($detalle->destino_entrega ?? 'mesa') !== ($item['destino_entrega'] ?? ($orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar'));
 
                 $detalle->fill([
                     'producto_id' => $productoNuevo->id,
@@ -962,6 +968,9 @@ class OrdenController extends Controller
                     'cantidad' => $cantidadNueva,
                     'precio_unitario' => $item['precio_unitario'],
                     'nota' => $item['nota'] ?? null,
+                    'destino_entrega' => $orden->tipo_orden === 'dine-in'
+                        ? ($item['destino_entrega'] ?? 'mesa')
+                        : 'llevar',
                 ]);
                 if ($cantidadNueva > (int) $datosAnterior['cantidad'] || $detalle->producto_id !== $datosAnterior['producto_id']) {
                     $detalle->estado_cocina = 'pendiente';
@@ -1009,6 +1018,9 @@ class OrdenController extends Controller
                 'cantidad' => $cantidadNueva,
                 'precio_unitario' => $item['precio_unitario'],
                 'nota' => $item['nota'] ?? null,
+                'destino_entrega' => $orden->tipo_orden === 'dine-in'
+                    ? ($item['destino_entrega'] ?? 'mesa')
+                    : 'llevar',
             ]);
             $this->crearOpcionesDetalle($detalle, $item['modificadores'] ?? []);
             // OrdenDetalle sincroniza su estación principal al guardarse. Esta segunda

@@ -22,6 +22,7 @@ class OrdenDetalle extends Model
         'cantidad',
         'precio_unitario',
         'nota',
+        'destino_entrega',
         'estado_cocina',
         'fecha_servido',
     ];

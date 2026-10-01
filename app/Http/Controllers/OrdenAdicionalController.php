@@ -117,6 +117,9 @@ class OrdenAdicionalController extends Controller
                     'cantidad' => 1,
                     'precio_unitario' => $precioUnitario,
                     'nota' => $request->input('nota'),
+                    'destino_entrega' => $orden->tipo_orden === 'dine-in'
+                        ? $request->input('destino_entrega', 'mesa')
+                        : 'llevar',
                     'estado_cocina' => 'pendiente',
                 ]);
                 foreach ($opciones as $opcion) {

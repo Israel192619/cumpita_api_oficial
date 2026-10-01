@@ -102,6 +102,7 @@ class CocinaController extends Controller
             ->filter(fn (array $orden) => count($orden['detalles']) > 0)
             ->values();
         $ordenes = $ordenes->concat($preordenesTempranas)->values();
+        $ordenes = $this->separarFichasPorDestino($ordenes);
 
         // Recalcular también durante la consulta hace que los indicadores se
         // recuperen aunque se haya perdido un evento del canal en tiempo real.
@@ -131,6 +132,7 @@ class CocinaController extends Controller
             ->orderBy('fecha_programada')->get()
             ->map(fn (Orden $orden) => $this->proyectarPreorden($orden, $estacion->id))
             ->filter(fn (array $orden) => count($orden['detalles']) > 0)->values();
+        $preordenes = $this->separarFichasPorDestino($preordenes);
 
         return response()->json([
             'orden_ids' => $ids,
@@ -425,6 +427,31 @@ class CocinaController extends Controller
                 return $data;
             })->filter()->values()->all(),
         ];
+    }
+
+    /** Una sola orden de cobro puede producir dos fichas operativas independientes. */
+    private function separarFichasPorDestino($ordenes)
+    {
+        return $ordenes->flatMap(function (array $orden) {
+            $grupos = collect($orden['detalles'] ?? [])->groupBy(
+                fn (array $detalle) => ($detalle['destino_entrega'] ?? ($orden['tipo_orden'] === 'dine-in' ? 'mesa' : 'llevar')) === 'llevar'
+                    ? 'llevar'
+                    : 'mesa'
+            );
+            $mixta = $grupos->count() > 1;
+
+            return $grupos->map(function ($detalles, string $destino) use ($orden, $mixta) {
+                $ficha = $orden;
+                $ficha['detalles'] = $detalles->values()->all();
+                $ficha['destino_entrega'] = $destino;
+                $ficha['es_mixta'] = $mixta;
+                $ficha['sufijo_ficha'] = $mixta ? ($destino === 'mesa' ? 'A' : 'B') : null;
+                $ficha['ficha_clave'] = $orden['id'].'-'.$destino;
+                $ficha['tipo_orden_original'] = $orden['tipo_orden'];
+                if ($orden['tipo_orden'] === 'dine-in' && $destino === 'llevar') $ficha['tipo_orden'] = 'to-go';
+                return $ficha;
+            })->values();
+        })->values();
     }
 
     private function stockPreparadoParrilla(int $estacionId): array

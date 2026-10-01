@@ -10,6 +10,43 @@ class CocinaPedidosTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_pedido_mixto_es_un_solo_cobro_y_dos_fichas_operativas(): void
+    {
+        $role = Role::create(['nombre' => 'Administrador']);
+        $user = User::factory()->create(['role_id' => $role->id]);
+        $cliente = Cliente::create(['nombre' => 'Cliente mixto']);
+        $categoria = Categoria::create(['nombre' => 'Platos']);
+        $cocina = EstacionTrabajo::create(['codigo' => 'COCINA', 'nombre' => 'Cocina', 'activa' => true, 'orden' => 1]);
+        $mesa = Producto::create(['categoria_id' => $categoria->id, 'estacion_id' => $cocina->id,
+            'nombre' => 'Comer aquí', 'precio' => 20, 'activo' => true, 'maneja_stock' => false]);
+        $llevar = Producto::create(['categoria_id' => $categoria->id, 'estacion_id' => $cocina->id,
+            'nombre' => 'Retirar luego', 'precio' => 30, 'activo' => true, 'maneja_stock' => false]);
+
+        $creada = $this->withToken(JWTAuth::fromUser($user))->postJson('/api/ordenes', [
+            'cliente_id' => $cliente->id,
+            'tipo_orden' => 'dine-in',
+            'subtotal' => 50,
+            'total' => 50,
+            'items' => [
+                ['producto_id' => $mesa->id, 'cantidad' => 1, 'precio_unitario' => 20, 'destino_entrega' => 'mesa'],
+                ['producto_id' => $llevar->id, 'cantidad' => 1, 'precio_unitario' => 30, 'destino_entrega' => 'llevar'],
+            ],
+        ])->assertCreated();
+
+        $this->assertDatabaseCount('ordenes', 1);
+        $this->assertDatabaseHas('orden_detalles', ['producto_id' => $mesa->id, 'destino_entrega' => 'mesa']);
+        $this->assertDatabaseHas('orden_detalles', ['producto_id' => $llevar->id, 'destino_entrega' => 'llevar']);
+
+        $fichas = collect($this->getJson('/api/kds/pedidos?fecha='.now()->toDateString().'&estacion=COCINA')
+            ->assertOk()->assertJsonCount(2, 'ordenes')->json('ordenes'))->keyBy('destino_entrega');
+        $this->assertSame($creada->json('orden.id'), $fichas['mesa']['id']);
+        $this->assertSame($creada->json('orden.id'), $fichas['llevar']['id']);
+        $this->assertSame('A', $fichas['mesa']['sufijo_ficha']);
+        $this->assertSame('B', $fichas['llevar']['sufijo_ficha']);
+        $this->assertSame('Comer aquí', $fichas['mesa']['detalles'][0]['producto']['nombre']);
+        $this->assertSame('Retirar luego', $fichas['llevar']['detalles'][0]['producto']['nombre']);
+    }
+
     public function test_combinacion_guarda_snapshot_y_llega_a_cocina_sin_perder_opciones(): void
     {
         $role = Role::create(['nombre' => 'Administrador']);
