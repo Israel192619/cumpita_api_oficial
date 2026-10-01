@@ -484,7 +484,8 @@ class ServicioController extends Controller
                 abort_unless($todosListos, 422, 'Todos los productos deben estar listos antes de entregar.');
             }
             foreach ($detallesGrupo as $detalle) {
-                if (!app(ServicioColaboracionService::class)->estado($detalle)['servido']) {
+                $estadoServicio = app(ServicioColaboracionService::class)->estado($detalle);
+                if (!$estadoServicio['entregado_por_id']) {
                     $estadoAnterior = $this->estadoAnteriorEntrega($detalle);
                     $detalle->estadosEstacion()->update(['estado' => 'servido', 'fecha_servido' => now()]);
                     $detalle->update(['estado_cocina' => 'servido', 'fecha_servido' => now()]);
@@ -637,7 +638,10 @@ class ServicioController extends Controller
         $montoEsperado = $esDelivery && $orden->delivery_monto_esperado !== null
             ? round((float) $orden->delivery_monto_esperado, 2)
             : null;
-        $grupoEntregado = $detalles->isNotEmpty() && $detalles->every(fn ($detalle) => !empty($detalle['servido']));
+        // Cocina y Parrilla usan `servido` para indicar que terminaron su parte.
+        // Una ficha solo deja Servicio cuando un mesero registró la entrega real.
+        $grupoEntregado = $orden->estado === 'entregado'
+            || ($detalles->isNotEmpty() && $detalles->every(fn ($detalle) => !empty($detalle['entregado_por_id'])));
         $tipoVisual = $orden->tipo_orden === 'dine-in' && $destino === 'llevar' ? 'to-go' : $orden->tipo_orden;
         return [
             'id' => $orden->id, 'numero_orden' => $orden->numero_orden, 'created_at' => $orden->created_at,

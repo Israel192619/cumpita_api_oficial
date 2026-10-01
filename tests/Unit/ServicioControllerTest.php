@@ -447,10 +447,19 @@ class ServicioControllerTest extends TestCase
         $this->autenticarServicio($mesero);
         $controller = new ServicioController();
 
+        $mesa->estadosEstacion()->update(['estado' => 'servido', 'fecha_servido' => now()]);
+        $mesa->update(['estado_cocina' => 'servido', 'fecha_servido' => now()]);
+        $tableroCocinaLista = $controller->index(Request::create('/', 'GET'), app(KdsEstacionService::class))->getData(true);
+        $this->assertCount(2, $tableroCocinaLista['mis_fichas']);
+        $this->assertCount(0, $tableroCocinaLista['mis_entregadas']);
+
         $controller->entregarCompleta($orden, Request::create('/', 'POST', ['destino_entrega' => 'mesa']));
         $this->assertSame('servido', $mesa->fresh()->estado_cocina);
         $this->assertNotSame('servido', $llevar->fresh()->estado_cocina);
         $this->assertNotSame('entregado', $orden->fresh()->estado);
+        $tableroMesaEntregada = $controller->index(Request::create('/', 'GET'), app(KdsEstacionService::class))->getData(true);
+        $this->assertSame(['llevar'], collect($tableroMesaEntregada['mis_fichas'])->pluck('destino_entrega')->all());
+        $this->assertSame(['mesa'], collect($tableroMesaEntregada['mis_entregadas'])->pluck('destino_entrega')->all());
 
         $controller->entregarCompleta($orden->fresh(), Request::create('/', 'POST', ['destino_entrega' => 'llevar']));
         $this->assertSame('servido', $llevar->fresh()->estado_cocina);
