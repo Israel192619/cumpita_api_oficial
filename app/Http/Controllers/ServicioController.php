@@ -77,7 +77,7 @@ class ServicioController extends Controller
             'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,color_fondo,estacion_id',
         ])->where('tipo_flujo', 'preorden')->where('estado_preorden', 'programada')
             ->where(fn ($query) => $query->whereNull('estado_solicitud')->orWhere('estado_solicitud', 'aceptada'))
-            ->whereDate('fecha_programada', now()->toDateString())
+            ->whereDate('fecha_programada', $fecha)
             ->orderBy('fecha_programada')->get();
 
         $fichasOrdenesActivas = $ordenes->flatMap(fn ($orden) => $this->fichasDeOrden($orden));

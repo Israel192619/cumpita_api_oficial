@@ -306,6 +306,28 @@ class ServicioControllerTest extends TestCase
         }
     }
 
+    public function test_consulta_historica_muestra_preordenes_de_la_fecha_seleccionada(): void
+    {
+        [$mesero] = $this->meseros();
+        $fechaHistorica = now()->subDay()->toDateString();
+        $historica = Orden::create([
+            'user_id' => $mesero->id, 'numero_orden' => 1, 'estado' => 'pendiente',
+            'tipo_flujo' => 'preorden', 'estado_preorden' => 'programada',
+            'fecha_programada' => $fechaHistorica.' 18:00:00',
+        ]);
+        Orden::create([
+            'user_id' => $mesero->id, 'numero_orden' => 2, 'estado' => 'pendiente',
+            'tipo_flujo' => 'preorden', 'estado_preorden' => 'programada',
+            'fecha_programada' => now()->addHour(),
+        ]);
+        $this->autenticarServicio($mesero);
+
+        $request = Request::create('/', 'GET', ['fecha' => $fechaHistorica]);
+        $tablero = (new ServicioController())->index($request, app(KdsEstacionService::class))->getData(true);
+
+        $this->assertSame([$historica->id], collect($tablero['preordenes_programadas'])->pluck('id')->all());
+    }
+
     public function test_asignacion_automatica_reparte_dos_por_mesero_y_deja_el_exceso_en_cola(): void
     {
         [$meseroA, $meseroB] = $this->meseros();
