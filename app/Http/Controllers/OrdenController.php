@@ -169,6 +169,10 @@ class OrdenController extends Controller
             'items.*.modificadores' => 'nullable|array',
             'items.*.modificadores.*.modificador_opcion_id' => 'required_with:items.*.modificadores|exists:modificador_opciones,id',
             'items.*.modificadores.*.precio_extra' => 'required_with:items.*.modificadores|numeric|min:0',
+        ], [
+            'fecha_programada.required_if' => 'Selecciona la fecha y hora de la preorden.',
+            'fecha_programada.date_format' => 'La fecha y hora de la preorden no tiene un formato válido.',
+            'fecha_programada.after' => 'La fecha y hora de la preorden ya pasó. Elige una hora futura.',
         ]);
         if ($validator->fails()) {
             return response()->json(['errors' => $validator->errors()], 422);
