@@ -54,6 +54,7 @@ class DashboardController extends Controller
         $gastosCaja = (float) GastoCaja::query()->whereIn('caja_id', $cajaIds)
             ->where('estado', 'ACTIVO')->whereBetween('created_at', [$desde, $hasta])->sum('monto');
         $efectivoEsperado = $montoApertura + $efectivo + $ingresosCaja - $retirosCaja - $gastosCaja;
+        $totalCajaQr = $efectivoEsperado + $qr;
         $cantidadPagosQr = (clone $pagos)->where('metodo_pago', 'qr')->count();
         $cantidadOrdenes = (clone $pagos)->where('tipo_pago', 'pago')->distinct()->count('id_orden');
         $diasPeriodo = $desde->diffInDays($hasta) + 1;
@@ -114,6 +115,7 @@ class DashboardController extends Controller
                 'retiros_caja' => round($retirosCaja, 2),
                 'gastos_caja' => round($gastosCaja, 2),
                 'efectivo_esperado' => round($efectivoEsperado, 2),
+                'total_caja_qr' => round($totalCajaQr, 2),
                 'cantidad_ordenes' => $cantidadOrdenes,
                 'ticket_promedio' => $cantidadOrdenes > 0 ? round($ventaTotal / $cantidadOrdenes, 2) : 0,
                 'cantidad_pagos_qr' => $cantidadPagosQr,

@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\Categoria;
+use App\Models\Caja;
 use App\Models\EstacionTrabajo;
 use App\Models\Orden;
 use App\Models\OrdenDetalle;
@@ -38,6 +39,9 @@ class DashboardControllerTest extends TestCase
             'user_id' => $admin->id, 'numero_orden' => 10, 'subtotal' => 120, 'descuento' => 0,
             'total' => 120, 'estado' => 'preparando', 'estado_pago' => 'parcial', 'tipo_flujo' => 'normal',
         ]);
+        Caja::create([
+            'user_id' => $admin->id, 'monto_apertura' => 50, 'fecha_apertura' => now(), 'estado' => 'abierta',
+        ]);
         OrdenDetalle::create(['orden_id' => $orden->id, 'producto_id' => $pescado->id,
             'estacion_id' => $parrilla->id, 'cantidad' => 2, 'precio_unitario' => 50, 'estado_cocina' => 'pendiente']);
         OrdenDetalle::create(['orden_id' => $orden->id, 'producto_id' => $sopa->id,
@@ -59,6 +63,8 @@ class DashboardControllerTest extends TestCase
             ->assertJsonPath('kpis.venta_total', 90)
             ->assertJsonPath('kpis.qr', 70)
             ->assertJsonPath('kpis.efectivo', 20)
+            ->assertJsonPath('kpis.efectivo_esperado', 70)
+            ->assertJsonPath('kpis.total_caja_qr', 140)
             ->assertJsonPath('kpis.cantidad_ordenes', 1)
             ->assertJsonPath('kpis.ticket_promedio', 90)
             ->assertJsonPath('operacion.ordenes_pendientes', 1)
