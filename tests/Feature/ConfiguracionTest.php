@@ -10,6 +10,8 @@ use App\Services\ConfiguracionService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
 
 class ConfiguracionTest extends TestCase
@@ -22,6 +24,14 @@ class ConfiguracionTest extends TestCase
         $migration->up();
         $ubicacionMigration = require database_path('migrations/2026_09_11_000002_create_ubicacion_restaurante_table.php');
         $ubicacionMigration->up();
+        Schema::create('roles', function (Blueprint $table) {
+            $table->id(); $table->string('nombre'); $table->timestamps();
+        });
+        Schema::create('users', function (Blueprint $table) {
+            $table->id(); $table->unsignedBigInteger('role_id')->nullable(); $table->string('name');
+            $table->string('email')->unique(); $table->string('password');
+            $table->boolean('asignacion_delivery_automatica')->default(false); $table->timestamps();
+        });
     }
 
     public function test_admin_can_save_restaurant_location_and_cashier_can_read_it(): void
@@ -75,5 +85,26 @@ class ConfiguracionTest extends TestCase
         $request = Request::create('/', 'POST', ['fecha_orden' => '2026-09-01T09:15:00']);
         app(ConfiguracionService::class)->aplicarFechaTrabajo($request, true);
         $this->assertSame('2026-09-01T09:15:00', $request->input('fecha_orden'));
+    }
+
+    public function test_admin_selects_waiters_for_automatic_delivery_assignment(): void
+    {
+        Event::fake([ConfiguracionActualizada::class]);
+        $this->withoutMiddleware(JwtMiddleware::class);
+        $admin = (new User)->setRelation('role', new Role(['nombre' => 'Admin']));
+        $rolMesero = Role::create(['nombre' => 'Mesero']);
+        $marco = User::create(['name' => 'Marco', 'email' => 'marco@test.local', 'password' => 'secret', 'role_id' => $rolMesero->id]);
+        $belen = User::create(['name' => 'Belen', 'email' => 'belen@test.local', 'password' => 'secret', 'role_id' => $rolMesero->id]);
+
+        $this->actingAs($admin, 'api')->putJson('/api/configuracion', [
+            'servicio' => ['meseros_delivery_ids' => [$belen->id]],
+        ])->assertOk()
+            ->assertJsonPath('servicio.meseros_delivery.0.nombre', 'Belen')
+            ->assertJsonPath('servicio.meseros_delivery.0.seleccionado', true)
+            ->assertJsonPath('servicio.meseros_delivery.1.nombre', 'Marco')
+            ->assertJsonPath('servicio.meseros_delivery.1.seleccionado', false);
+
+        $this->assertFalse((bool) $marco->fresh()->asignacion_delivery_automatica);
+        $this->assertTrue((bool) $belen->fresh()->asignacion_delivery_automatica);
     }
 }

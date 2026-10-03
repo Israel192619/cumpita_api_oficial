@@ -12,7 +12,7 @@ use Illuminate\Notifications\Notifiable;
 use Tymon\JWTAuth\Contracts\JWTSubject;
 
 
-#[Fillable(['name', 'username', 'email', 'password', 'pin', 'role_id', 'estacion_id'])]
+#[Fillable(['name', 'username', 'email', 'password', 'pin', 'role_id', 'estacion_id', 'asignacion_delivery_automatica'])]
 #[Hidden(['password', 'pin', 'remember_token'])]
 class User extends Authenticatable implements JWTSubject
 {
@@ -29,6 +29,7 @@ class User extends Authenticatable implements JWTSubject
         return [
             'email_verified_at' => 'datetime',
             'password' => 'hashed',
+            'asignacion_delivery_automatica' => 'boolean',
         ];
     }
     /**

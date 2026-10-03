@@ -40,6 +40,7 @@ class ServicioControllerTest extends TestCase
         });
         Schema::create('users', function (Blueprint $table) {
             $table->id(); $table->unsignedBigInteger('role_id')->nullable(); $table->unsignedBigInteger('estacion_id')->nullable(); $table->string('name');
+            $table->boolean('asignacion_delivery_automatica')->default(false);
             $table->string('email')->unique(); $table->string('password'); $table->string('pin')->nullable();
             $table->rememberToken(); $table->timestamps();
         });
@@ -378,6 +379,43 @@ class ServicioControllerTest extends TestCase
         $this->assertTrue($resultado['disponible']);
         $this->assertCount(1, $resultado['asignadas']);
         $this->assertSame($meseroA->id, $ordenes->last()->fresh()->mesero_id);
+    }
+
+    public function test_delivery_solo_se_asigna_automaticamente_a_mesero_seleccionado(): void
+    {
+        [$meseroA, $meseroB] = $this->meseros();
+        $meseroA->update(['asignacion_delivery_automatica' => false]);
+        $asignacion = app(ServicioAsignacionAutomaticaService::class);
+        $asignacion->registrarYAsignar($meseroA, 'sesion-a');
+        $asignacion->registrarYAsignar($meseroB, 'sesion-b');
+        $delivery = Orden::create([
+            'user_id' => $meseroA->id, 'numero_orden' => 220, 'estado' => 'pendiente',
+            'tipo_orden' => 'delivery', 'fecha_orden' => now(),
+        ]);
+        $mesa = Orden::create([
+            'user_id' => $meseroA->id, 'numero_orden' => 221, 'estado' => 'pendiente',
+            'tipo_orden' => 'dine-in', 'fecha_orden' => now(),
+        ]);
+
+        $asignacion->registrarYAsignar($meseroA, 'sesion-a');
+
+        $this->assertSame($meseroB->id, $delivery->fresh()->mesero_id);
+        $this->assertSame($meseroA->id, $mesa->fresh()->mesero_id);
+    }
+
+    public function test_mesero_no_seleccionado_para_delivery_puede_tomarlo_manualmente(): void
+    {
+        [$meseroA] = $this->meseros();
+        $meseroA->update(['asignacion_delivery_automatica' => false]);
+        $delivery = Orden::create([
+            'user_id' => $meseroA->id, 'numero_orden' => 222, 'estado' => 'pendiente',
+            'tipo_orden' => 'delivery', 'fecha_orden' => now(),
+        ]);
+        $this->autenticarServicio($meseroA);
+
+        (new ServicioController())->tomar($delivery);
+
+        $this->assertSame($meseroA->id, $delivery->fresh()->mesero_id);
     }
 
     public function test_cerrar_servicio_desde_celular_no_invalida_el_jwt_principal(): void
@@ -1025,6 +1063,7 @@ class ServicioControllerTest extends TestCase
         return collect(['a', 'b'])->map(fn ($sufijo) => User::create([
             'name' => 'Mesero ' . strtoupper($sufijo), 'email' => $sufijo . '@test.local',
             'password' => Hash::make('password'), 'role_id' => $role->id,
+            'asignacion_delivery_automatica' => true,
         ]))->all();
     }
 }
