@@ -710,6 +710,21 @@ class ServicioControllerTest extends TestCase
         $this->assertArrayNotHasKey('pin', $actualizacion->getData(true)['data']);
     }
 
+    public function test_encargado_puede_tener_pin_de_autorizacion_sin_exponerlo(): void
+    {
+        $role = Role::create(['nombre' => 'Encargado']);
+        $controller = new UserController();
+        $creacion = $controller->store(new Request([
+            'name' => 'Encargada', 'email' => 'encargada@test.local', 'password' => 'password123',
+            'pin' => '4321', 'role_id' => $role->id, 'direccion' => 'Centro', 'numero_celular' => '70000001',
+        ]));
+        $user = User::where('email', 'encargada@test.local')->firstOrFail();
+
+        $this->assertSame(201, $creacion->status());
+        $this->assertTrue(Hash::check('4321', $user->pin));
+        $this->assertArrayNotHasKey('pin', $creacion->getData(true)['user']);
+    }
+
     public function test_liberar_ficha_conserva_estado_y_registra_historial(): void
     {
         [$mesero] = $this->meseros();

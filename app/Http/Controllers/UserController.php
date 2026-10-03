@@ -56,13 +56,13 @@ class UserController extends Controller
         DB::beginTransaction();
         
         try{
-            $esMesero = Role::whereKey($request->role_id)
-                ->whereRaw('LOWER(nombre) = ?', ['mesero'])->exists();
+            $rol = mb_strtolower(trim((string) Role::whereKey($request->role_id)->value('nombre')));
+            $permitePin = in_array($rol, ['mesero', 'admin', 'administrador', 'gerente', 'encargado', 'supervisor'], true);
             $datosUsuario = [
                 'name' => $request->name,
                 'email' => $request->email,
                 'password' => Hash::make($request->password),
-                'pin' => $esMesero && $request->filled('pin') ? Hash::make($request->pin) : null,
+                'pin' => $permitePin && $request->filled('pin') ? Hash::make($request->pin) : null,
                 'role_id' => $request->role_id,
                 'estacion_id' => $estacionId,
             ];
@@ -159,14 +159,14 @@ class UserController extends Controller
                 $datosUsuario['username'] = Str::lower(trim($request->username));
             }
             $user->update($datosUsuario);
-            $esMesero = Role::whereKey($request->role_id)
-                ->whereRaw('LOWER(nombre) = ?', ['mesero'])->exists();
+            $rol = mb_strtolower(trim((string) Role::whereKey($request->role_id)->value('nombre')));
+            $permitePin = in_array($rol, ['mesero', 'admin', 'administrador', 'gerente', 'encargado', 'supervisor'], true);
             if ($request->filled('password')) {
                 $user->update([
                     'password' => Hash::make($request->password),
                 ]);
             }
-            if (!$esMesero) {
+            if (!$permitePin) {
                 $user->update(['pin' => null]);
             } elseif ($request->filled('pin')) {
                 $user->update(['pin' => Hash::make($request->pin)]);

@@ -14,15 +14,34 @@ use App\Models\Producto;
 use App\Models\ModificadorOpcion;
 use App\Models\ReservaStock;
 use App\Models\ReservaStockModificador;
+use App\Models\User;
 use App\Events\ReservaStockActualizadaEvent;
 use App\Events\StockActualizadoEvent;
 use App\Services\KdsEstacionService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Hash;
 
 class OrdenAdicionalController extends Controller
 {
+    private const ROLES_AUTORIZACION_CANCELACION = ['admin', 'administrador', 'gerente', 'encargado', 'supervisor'];
+
+    public function autorizadoresCancelacion()
+    {
+        $this->asegurarMesero();
+
+        return response()->json([
+            'autorizadores' => User::query()
+                ->whereNotNull('pin')
+                ->whereHas('role', fn ($query) => $query->whereIn(DB::raw('LOWER(nombre)'), self::ROLES_AUTORIZACION_CANCELACION))
+                ->orderBy('name')
+                ->get(['id', 'name'])
+                ->map(fn (User $usuario) => ['id' => (int) $usuario->id, 'nombre' => $usuario->name])
+                ->values(),
+        ]);
+    }
+
     public function buscar(Request $request)
     {
         $this->asegurarMesero();
@@ -184,14 +203,23 @@ class OrdenAdicionalController extends Controller
 
     public function cancelar(Request $request, Orden $orden)
     {
-        $datos = $request->validate(['motivo' => ['nullable', 'string', 'max:255']]);
-        $usuarioId = (int) auth('api')->id();
+        $datos = $request->validate([
+            'motivo' => ['required', 'string', 'min:3', 'max:255'],
+            'autorizador_id' => ['required', 'integer', 'exists:users,id'],
+            'pin' => ['required', 'digits_between:4,6'],
+        ]);
+        $solicitanteId = (int) auth('api')->id();
+        $solicitanteNombre = (string) auth('api')->user()?->name;
+        $autorizador = User::with('role')->whereKey($datos['autorizador_id'])->first();
+        $rolAutorizador = mb_strtolower(trim($autorizador?->role?->nombre ?? ''));
+        abort_unless($autorizador && in_array($rolAutorizador, self::ROLES_AUTORIZACION_CANCELACION, true), 403, 'El usuario seleccionado no puede autorizar cancelaciones.');
+        abort_unless($autorizador->pin && Hash::check($datos['pin'], $autorizador->pin), 401, 'PIN de autorización incorrecto.');
         $productoStocks = [];
         $opcionStocks = [];
 
-        $resultado = DB::transaction(function () use ($orden, $datos, $usuarioId, &$productoStocks, &$opcionStocks) {
+        $resultado = DB::transaction(function () use ($orden, $datos, $solicitanteId, $solicitanteNombre, $autorizador, &$productoStocks, &$opcionStocks) {
             $orden = Orden::lockForUpdate()->findOrFail($orden->id);
-            $this->asegurarEditablePorMesero($orden, $usuarioId);
+            $this->asegurarEditablePorMesero($orden, $solicitanteId);
             abort_if($orden->estado === 'entregado', 422, 'El pedido ya fue entregado. Debes corregirlo desde Caja.');
             $pagado = round((float) PagoOrden::where('id_orden', $orden->id)->sum('monto_pagado'), 2);
             abort_if($pagado > 0, 422, 'El pedido ya tiene pagos registrados. Debes cancelarlo desde Caja para procesar la devolución.');
@@ -214,16 +242,29 @@ class OrdenAdicionalController extends Controller
 
             HistorialCambioOrden::create([
                 'orden_id' => $orden->id,
-                'user_id' => $usuarioId,
+                'user_id' => $autorizador->id,
                 'tipo_cambio' => 'orden_cancelada',
                 'datos_anterior' => ['estado' => $orden->estado],
-                'datos_nuevo' => ['estado' => 'cancelado', 'motivo' => trim((string) ($datos['motivo'] ?? '')) ?: 'Cancelado desde Servicio', 'origen' => 'servicio_mesero'],
+                'datos_nuevo' => [
+                    'estado' => 'cancelado',
+                    'motivo' => trim($datos['motivo']),
+                    'origen' => 'servicio_mesero_autorizado',
+                    'solicitado_por_id' => $solicitanteId,
+                    'solicitado_por' => $solicitanteNombre,
+                    'autorizado_por_id' => (int) $autorizador->id,
+                    'autorizado_por' => $autorizador->name,
+                ],
             ]);
             $orden->update(['estado' => 'cancelado', 'estado_pago' => 'completado', 'version' => (int) $orden->version + 1]);
             return $orden->fresh();
         });
 
-        $this->notificarCambio($resultado, 'cancelada', $usuarioId, ' canceló la ficha #'.$resultado->numero_orden.'.');
+        $this->notificarCambio(
+            $resultado,
+            'cancelada',
+            $solicitanteId,
+            ' solicitó cancelar la ficha #'.$resultado->numero_orden.'; autorizó '.$autorizador->name.'.'
+        );
         $this->emitirStocks($productoStocks, $opcionStocks);
 
         return response()->json(['message' => 'Pedido cancelado. El stock fue devuelto.']);

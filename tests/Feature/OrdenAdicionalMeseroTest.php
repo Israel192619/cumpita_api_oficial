@@ -6,6 +6,7 @@ use App\Events\OrdenCocinaActualizadaEvent;
 use App\Models\Categoria;
 use App\Models\Cliente;
 use App\Models\EstacionTrabajo;
+use App\Models\HistorialCambioOrden;
 use App\Models\Mesa;
 use App\Models\Modificador;
 use App\Models\ModificadorOpcion;
@@ -16,6 +17,7 @@ use App\Models\Role;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Hash;
 use Tests\TestCase;
 use Tymon\JWTAuth\Facades\JWTAuth;
 
@@ -214,17 +216,67 @@ class OrdenAdicionalMeseroTest extends TestCase
     public function test_mesero_cancela_pedido_sin_pago_y_devuelve_todo_el_stock(): void
     {
         [$mesero, $orden, $producto] = $this->escenario();
+        $rolAutorizador = Role::create(['nombre' => 'Encargado']);
+        $autorizador = User::factory()->create([
+            'role_id' => $rolAutorizador->id,
+            'pin' => Hash::make('8642'),
+        ]);
         $producto->update(['stock' => 8]);
         OrdenDetalle::create(['orden_id' => $orden->id, 'producto_id' => $producto->id,
             'estacion_id' => $producto->estacion_id, 'cantidad' => 2, 'precio_unitario' => 20]);
 
         $this->withToken(JWTAuth::fromUser($mesero))->postJson("/api/servicio/ordenes/{$orden->id}/cancelar", [
             'motivo' => 'Cliente canceló',
+            'autorizador_id' => $autorizador->id,
+            'pin' => '8642',
         ])->assertOk()->assertJsonPath('message', 'Pedido cancelado. El stock fue devuelto.');
 
         $this->assertDatabaseHas('ordenes', ['id' => $orden->id, 'estado' => 'cancelado', 'estado_pago' => 'completado']);
         $this->assertEquals(10, $producto->fresh()->stock);
-        $this->assertDatabaseHas('historial_cambios_orden', ['orden_id' => $orden->id, 'tipo_cambio' => 'orden_cancelada', 'user_id' => $mesero->id]);
+        $this->assertDatabaseHas('historial_cambios_orden', ['orden_id' => $orden->id, 'tipo_cambio' => 'orden_cancelada', 'user_id' => $autorizador->id]);
+        $historial = HistorialCambioOrden::where('orden_id', $orden->id)->where('tipo_cambio', 'orden_cancelada')->firstOrFail();
+        $this->assertSame($mesero->id, $historial->datos_nuevo['solicitado_por_id']);
+        $this->assertSame($autorizador->id, $historial->datos_nuevo['autorizado_por_id']);
+        $this->assertSame('Cliente canceló', $historial->datos_nuevo['motivo']);
+    }
+
+    public function test_pin_incorrecto_no_cancela_ni_devuelve_stock(): void
+    {
+        [$mesero, $orden, $producto] = $this->escenario();
+        $rolAutorizador = Role::create(['nombre' => 'Administrador']);
+        $autorizador = User::factory()->create([
+            'role_id' => $rolAutorizador->id,
+            'pin' => Hash::make('8642'),
+        ]);
+        $producto->update(['stock' => 8]);
+        OrdenDetalle::create(['orden_id' => $orden->id, 'producto_id' => $producto->id,
+            'estacion_id' => $producto->estacion_id, 'cantidad' => 2, 'precio_unitario' => 20]);
+
+        $this->withToken(JWTAuth::fromUser($mesero))->postJson("/api/servicio/ordenes/{$orden->id}/cancelar", [
+            'motivo' => 'Cliente canceló',
+            'autorizador_id' => $autorizador->id,
+            'pin' => '1111',
+        ])->assertUnauthorized()->assertJsonPath('message', 'PIN de autorización incorrecto.');
+
+        $this->assertDatabaseHas('ordenes', ['id' => $orden->id, 'estado' => 'pendiente']);
+        $this->assertEquals(8, $producto->fresh()->stock);
+        $this->assertDatabaseMissing('historial_cambios_orden', ['orden_id' => $orden->id, 'tipo_cambio' => 'orden_cancelada']);
+    }
+
+    public function test_lista_solo_autorizadores_con_rol_permitido_y_pin(): void
+    {
+        [$mesero] = $this->escenario();
+        $rolEncargado = Role::create(['nombre' => 'Encargado']);
+        $rolCajero = Role::create(['nombre' => 'Cajero']);
+        $permitido = User::factory()->create(['name' => 'Ana Encargada', 'role_id' => $rolEncargado->id, 'pin' => Hash::make('1234')]);
+        User::factory()->create(['name' => 'Sin Pin', 'role_id' => $rolEncargado->id, 'pin' => null]);
+        User::factory()->create(['name' => 'Caja Con Pin', 'role_id' => $rolCajero->id, 'pin' => Hash::make('1234')]);
+
+        $this->withToken(JWTAuth::fromUser($mesero))->getJson('/api/servicio/autorizadores-cancelacion')
+            ->assertOk()
+            ->assertJsonCount(1, 'autorizadores')
+            ->assertJsonPath('autorizadores.0.id', $permitido->id)
+            ->assertJsonPath('autorizadores.0.nombre', 'Ana Encargada');
     }
 
     private function escenario(): array
