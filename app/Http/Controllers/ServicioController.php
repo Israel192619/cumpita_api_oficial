@@ -52,6 +52,7 @@ class ServicioController extends Controller
         $base = Orden::with([
             'mesa:id,numero', 'cliente', 'detalles.producto:id,nombre,categoria_id', 'detalles.producto.categoria:id,nombre,parent_id', 'detalles.producto.categoria.parent:id,nombre',
             'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,color_fondo,estacion_id', 'detalles.estadosEstacion', 'detalles.historialCambios.user:id,name',
+            'historialCambios',
             'mesero:id,name', 'asignacionesServicio.mesero:id,name',
             'pagos:id,id_orden,monto_pagado', 'deliveryCambioPreparadoPor:id,name',
         ])->operativas()->deFechaOperativa($fecha)
@@ -66,6 +67,7 @@ class ServicioController extends Controller
         $entregadas = Orden::with([
                 'mesa:id,numero', 'cliente', 'detalles.producto:id,nombre,categoria_id', 'detalles.producto.categoria:id,nombre,parent_id', 'detalles.producto.categoria.parent:id,nombre',
                 'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,color_fondo,estacion_id', 'detalles.estadosEstacion', 'detalles.historialCambios.user:id,name',
+                'historialCambios',
                 'mesero:id,name', 'asignacionesServicio.mesero:id,name',
                 'pagos:id,id_orden,monto_pagado', 'deliveryCambioPreparadoPor:id,name',
             ])->operativas()->deFechaOperativa($fecha)
@@ -245,6 +247,7 @@ class ServicioController extends Controller
                     $detalle->update(['estado_cocina' => 'servido', 'fecha_servido' => now()]);
                     $colaboracion->registrar($detalle, $mesero->id, 'entregar', $estadoAnterior);
                 }
+                $this->registrarEntregaFicha($orden, $mesero->id, $destino);
                 $todosEntregados = OrdenDetalle::with('historialCambios.user')->where('orden_id', $orden->id)->get()->every(
                     fn ($detalle) => !empty($colaboracion->estado($detalle)['entregado_por_id'])
                 );
@@ -573,6 +576,9 @@ class ServicioController extends Controller
                     app(ServicioColaboracionService::class)->registrar($detalle, $mesero->id, 'entregar', $estadoAnterior);
                 }
             }
+            // Los checks de producto registran quién lo llevó, pero no cierran la
+            // ficha. Este registro separado prueba que se pulsó Entregar.
+            $this->registrarEntregaFicha($orden, $mesero->id, $destino);
             $orden->load('detalles.historialCambios.user');
             $todoElPedidoEntregado = $orden->detalles->isNotEmpty() && $orden->detalles->every(
                 fn ($detalle) => !empty(app(ServicioColaboracionService::class)->estado($detalle)['entregado_por_id'])
@@ -727,7 +733,13 @@ class ServicioController extends Controller
         // Cocina y Parrilla usan `servido` para indicar que terminaron su parte.
         // Una ficha solo deja Servicio cuando un mesero registró la entrega real.
         $grupoEntregado = $orden->estado === 'entregado'
-            || ($detalles->isNotEmpty() && $detalles->every(fn ($detalle) => !empty($detalle['entregado_por_id'])));
+            || $orden->historialCambios->contains(function ($cambio) use ($destino) {
+                $datos = $cambio->datos_nuevo ?? [];
+                return $cambio->orden_detalle_id === null
+                    && ($datos['origen'] ?? null) === 'servicio_ficha'
+                    && ($datos['accion'] ?? null) === 'entregar'
+                    && ($datos['destino_entrega'] ?? null) === $destino;
+            });
         $tipoVisual = $orden->tipo_orden === 'dine-in' && $destino === 'llevar' ? 'to-go' : $orden->tipo_orden;
         return [
             'id' => $orden->id, 'numero_orden' => $orden->numero_orden, 'created_at' => $orden->created_at,
@@ -886,6 +898,24 @@ class ServicioController extends Controller
                 'fecha_servido' => $estado->fecha_servido?->toIso8601String(),
             ])->values()->all(),
         ];
+    }
+
+    private function registrarEntregaFicha(Orden $orden, int $usuarioId, string $destino): void
+    {
+        HistorialCambioOrden::firstOrCreate([
+            'orden_id' => $orden->id,
+            'orden_detalle_id' => null,
+            'tipo_cambio' => 'estado_cambiado',
+            'datos_nuevo' => [
+                'origen' => 'servicio_ficha',
+                'accion' => 'entregar',
+                'destino_entrega' => $destino,
+            ],
+        ], [
+            'user_id' => $usuarioId,
+        ]);
+        $orden->unsetRelation('historialCambios');
+        $orden->load('historialCambios');
     }
 
     private function registrarLiberacion(Orden $orden, int $meseroId, string $motivo): void

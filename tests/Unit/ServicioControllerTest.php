@@ -469,6 +469,14 @@ class ServicioControllerTest extends TestCase
         $this->assertDatabaseMissing('orden_detalle_estaciones', [
             'orden_detalle_id' => $detalle->id, 'estado' => 'pendiente',
         ]);
+        $tableroConProductosMarcados = $controller->index(
+            Request::create('/api/servicio', 'GET'),
+            app(KdsEstacionService::class),
+        )->getData(true);
+        $this->assertCount(1, $tableroConProductosMarcados['mis_fichas']);
+        $this->assertCount(0, $tableroConProductosMarcados['mis_entregadas']);
+        $this->assertNotSame('entregado', $tableroConProductosMarcados['mis_fichas'][0]['estado']);
+        $this->assertNotNull($tableroConProductosMarcados['mis_fichas'][0]['detalles'][0]['entregado_por_id']);
         try {
             $controller->entregar($orden->fresh());
             $this->fail('No se debe entregar la ficha sin confirmar los cubiertos.');
@@ -514,8 +522,14 @@ class ServicioControllerTest extends TestCase
             'user_id' => $mesero->id,
             'tipo_cambio' => 'estado_cambiado',
         ]);
-        $this->assertSame('entregar', HistorialCambioOrden::latest('id')->firstOrFail()->datos_nuevo['accion']);
-        $this->assertSame('pendiente', HistorialCambioOrden::latest('id')->firstOrFail()->datos_anterior['estado_cocina']);
+        $cambioProducto = HistorialCambioOrden::where('orden_detalle_id', $detalle->id)->latest('id')->firstOrFail();
+        $this->assertSame('entregar', $cambioProducto->datos_nuevo['accion']);
+        $this->assertSame('pendiente', $cambioProducto->datos_anterior['estado_cocina']);
+        $this->assertDatabaseHas('historial_cambios_orden', [
+            'orden_id' => $orden->id,
+            'orden_detalle_id' => null,
+            'tipo_cambio' => 'estado_cambiado',
+        ]);
     }
 
     public function test_entrega_de_una_ficha_mixta_no_cierra_la_otra_parte(): void
