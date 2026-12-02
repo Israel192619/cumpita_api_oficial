@@ -10,8 +10,10 @@ class ModificadorOpcion extends Model
     protected $table = 'modificador_opciones';
     protected $fillable = ['modificador_id', 'nombre', 'precio_extra', 'imagen', 'mostrar_imagen', 'activo', 'maneja_stock', 'stock', 'stock_minimo'];
     protected $appends = ['imagen_url'];
+    protected $hidden = ['costo_unitario'];
     protected $casts = [
         'precio_extra' => 'decimal:2',
+        'costo_unitario' => 'decimal:4',
         'activo' => 'boolean',
         'mostrar_imagen' => 'boolean',
         'maneja_stock' => 'boolean',

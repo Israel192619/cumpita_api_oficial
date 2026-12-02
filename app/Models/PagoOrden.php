@@ -46,4 +46,9 @@ class PagoOrden extends Model
     {
         return $this->belongsTo(Caja::class, 'caja_origen_id');
     }
+
+    public function correcciones()
+    {
+        return $this->hasMany(PagoOrdenCorreccion::class, 'pago_orden_id')->latest('id');
+    }
 }

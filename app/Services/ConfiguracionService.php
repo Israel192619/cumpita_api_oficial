@@ -7,6 +7,17 @@ use Illuminate\Support\Facades\DB;
 
 class ConfiguracionService
 {
+    public function vozParrillaHabilitada(): bool
+    {
+        return (bool) DB::table('configuraciones')->where('clave', 'parrilla.voz_habilitada')->value('valor');
+    }
+
+    public function modoLogrosHabilitado(): bool
+    {
+        return (bool) \Illuminate\Support\Facades\Cache::remember('servicio:modo_logros:v1', 30,
+            fn () => DB::table('configuraciones')->where('clave', 'servicio.modo_logros')->value('valor') ?? false);
+    }
+
     public function ubicacionRestaurante(): ?array
     {
         $ubicacion = DB::table('ubicacion_restaurante')->where('id', 1)->first();

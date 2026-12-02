@@ -12,6 +12,7 @@ class OrdenDetalle extends Model
     }
 
     protected $table = 'orden_detalles'; 
+    protected $hidden = ['costo_unitario', 'costo_partes'];
 
     protected $fillable = [
         'orden_id',
@@ -21,6 +22,11 @@ class OrdenDetalle extends Model
         'estacion_id',
         'cantidad',
         'precio_unitario',
+        'descuento_tipo',
+        'descuento_valor',
+        'descuento_unitario',
+        'costo_unitario',
+        'costo_partes',
         'nota',
         'destino_entrega',
         'estado_cocina',
@@ -30,6 +36,10 @@ class OrdenDetalle extends Model
     protected $casts = [
         'cantidad' => 'integer',
         'precio_unitario' => 'decimal:2',
+        'descuento_valor' => 'decimal:2',
+        'descuento_unitario' => 'decimal:2',
+        'costo_unitario' => 'decimal:4',
+        'costo_partes' => 'array',
         'nota' => 'string',
         'fecha_servido' => 'datetime',
     ];

@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Events\OrdenCocinaActualizadaEvent;
+use App\Events\PreordenActualizadaEvent;
 use App\Events\ServicioFichaActualizadaEvent;
 use App\Http\Requests\AgregarAdicionalOrdenRequest;
 use App\Models\HistorialCambioOrden;
@@ -18,6 +19,7 @@ use App\Models\User;
 use App\Events\ReservaStockActualizadaEvent;
 use App\Events\StockActualizadoEvent;
 use App\Services\KdsEstacionService;
+use App\Services\CosteoProductoService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -128,18 +130,22 @@ class OrdenAdicionalController extends Controller
             $precioUnitario = (float) $producto->precio;
             $extras = (float) $opciones->sum(fn ($opcion) => (float) $opcion->precio_extra);
             $detalles = collect();
+            $costo = CosteoProductoService::captura($producto, $idsSeleccionados->all(), $opcionesBloqueadas);
 
             for ($unidad = 0; $unidad < $cantidad; $unidad++) {
                 $detalle = OrdenDetalle::create([
+                    ...$costo,
                     'orden_id' => $orden->id,
                     'producto_id' => $producto->id,
                     'estacion_id' => $producto->estacion_id,
                     'cantidad' => 1,
                     'precio_unitario' => $precioUnitario,
                     'nota' => $request->input('nota'),
-                    'destino_entrega' => $orden->tipo_orden === 'dine-in'
-                        ? $request->input('destino_entrega', 'mesa')
-                        : 'llevar',
+                    'destino_entrega' => $request->input('destino_entrega', match ($orden->tipo_orden) {
+                        'delivery' => 'delivery',
+                        'to-go' => 'llevar',
+                        default => 'mesa',
+                    }),
                     'estado_cocina' => 'pendiente',
                 ]);
                 foreach ($opciones as $opcion) {
@@ -177,6 +183,8 @@ class OrdenAdicionalController extends Controller
                 'entregada_en' => null,
                 'estado_pago' => $pagado <= 0 ? 'pendiente' : ($pagado < $total ? 'parcial' : 'completado'),
             ]);
+
+            app(\App\Services\OrdenDestinoService::class)->sincronizar($orden);
 
             if ($sesionReserva) {
                 ReservaStock::where('sesion_id', $sesionReserva)->delete();
@@ -227,14 +235,17 @@ class OrdenAdicionalController extends Controller
             foreach (OrdenDetalle::with(['producto', 'opciones.modificadorOpcion'])->where('orden_id', $orden->id)->get() as $detalle) {
                 $producto = Producto::lockForUpdate()->find($detalle->producto_id);
                 if ($producto?->maneja_stock && $producto->stock !== null) {
-                    $producto->increment('stock', (int) $detalle->cantidad);
+                    CosteoProductoService::reponer($producto, (int) $detalle->cantidad, CosteoProductoService::costoInventario($detalle->costo_partes));
                     app(\App\Services\StockPreparadoService::class)->ajustarPorVenta($producto, -(int) $detalle->cantidad);
                     $productoStocks[$producto->id] = (int) $producto->fresh()->stock;
                 }
+                $opcionesDevueltas = [];
                 foreach ($detalle->opciones as $opcionDetalle) {
                     $opcion = ModificadorOpcion::lockForUpdate()->find($opcionDetalle->modificador_opcion_id);
                     if ($opcion?->maneja_stock && $opcion->stock !== null) {
-                        $opcion->increment('stock', (int) $detalle->cantidad);
+                        $indice = $opcionesDevueltas[$opcion->id] ?? 0;
+                        CosteoProductoService::reponer($opcion, (int) $detalle->cantidad, CosteoProductoService::costoOpcion($detalle->costo_partes, $opcion->id, $indice));
+                        $opcionesDevueltas[$opcion->id] = $indice + 1;
                         $opcionStocks[$opcion->id] = (int) $opcion->fresh()->stock;
                     }
                 }
@@ -255,7 +266,16 @@ class OrdenAdicionalController extends Controller
                     'autorizado_por' => $autorizador->name,
                 ],
             ]);
-            $orden->update(['estado' => 'cancelado', 'estado_pago' => 'completado', 'version' => (int) $orden->version + 1]);
+            $cancelacion = ['estado' => 'cancelado', 'estado_pago' => 'completado', 'version' => (int) $orden->version + 1];
+            if ($orden->tipo_flujo === 'preorden') {
+                $cancelacion += [
+                    'estado_preorden' => 'cancelada',
+                    'preorden_cancelada_en' => now(),
+                    'preorden_cancelada_por' => $autorizador->id,
+                    'motivo_cancelacion_preorden' => trim($datos['motivo']),
+                ];
+            }
+            $orden->update($cancelacion);
             return $orden->fresh();
         });
 
@@ -266,6 +286,9 @@ class OrdenAdicionalController extends Controller
             ' solicitó cancelar la ficha #'.$resultado->numero_orden.'; autorizó '.$autorizador->name.'.'
         );
         $this->emitirStocks($productoStocks, $opcionStocks);
+        if ($resultado->tipo_flujo === 'preorden') {
+            event(new PreordenActualizadaEvent($resultado, 'preorden_cancelada'));
+        }
 
         return response()->json(['message' => 'Pedido cancelado. El stock fue devuelto.']);
     }

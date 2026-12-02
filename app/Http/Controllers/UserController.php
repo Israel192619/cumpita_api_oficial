@@ -57,7 +57,7 @@ class UserController extends Controller
         
         try{
             $rol = mb_strtolower(trim((string) Role::whereKey($request->role_id)->value('nombre')));
-            $permitePin = in_array($rol, ['mesero', 'admin', 'administrador', 'gerente', 'encargado', 'supervisor'], true);
+            $permitePin = in_array($rol, ['mesero', 'admin', 'administrador', 'gerente', 'encargado', 'supervisor', 'cocinero', 'cocina', 'parrilla'], true);
             $datosUsuario = [
                 'name' => $request->name,
                 'email' => $request->email,
@@ -160,7 +160,7 @@ class UserController extends Controller
             }
             $user->update($datosUsuario);
             $rol = mb_strtolower(trim((string) Role::whereKey($request->role_id)->value('nombre')));
-            $permitePin = in_array($rol, ['mesero', 'admin', 'administrador', 'gerente', 'encargado', 'supervisor'], true);
+            $permitePin = in_array($rol, ['mesero', 'admin', 'administrador', 'gerente', 'encargado', 'supervisor', 'cocinero', 'cocina', 'parrilla'], true);
             if ($request->filled('password')) {
                 $user->update([
                     'password' => Hash::make($request->password),

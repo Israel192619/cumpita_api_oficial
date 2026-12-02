@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\CosteoProductoService;
+
 use App\Events\PreordenActualizadaEvent;
 use App\Events\StockActualizadoEvent;
 use App\Models\Cliente;
@@ -147,7 +149,11 @@ class SolicitudPreordenController extends Controller
                         'cantidad' => 1,
                         'precio_unitario' => $producto->precio,
                         'nota' => $item['nota'] ?? null,
-                        'destino_entrega' => $data['tipo_orden'] === 'dine-in' ? 'mesa' : 'llevar',
+                        'destino_entrega' => match ($data['tipo_orden']) {
+                            'delivery' => 'delivery',
+                            'to-go' => 'llevar',
+                            default => 'mesa',
+                        },
                     ]);
                     foreach ($item['modificador_opcion_ids'] ?? [] as $id) {
                         OrdenDetalleOpcion::create(['orden_detalle_id' => $detalle->id, 'modificador_opcion_id' => $id, 'precio_extra' => $opciones->get($id)->precio_extra]);
@@ -271,13 +277,17 @@ class SolicitudPreordenController extends Controller
                     $producto->decrement('stock', $detalle->cantidad);
                     app(\App\Services\StockPreparadoService::class)->ajustarPorVenta($producto, (int) $detalle->cantidad);
                 }
+                $opciones = collect();
                 foreach ($detalle->opciones as $detalleOpcion) {
                     $opcion = ModificadorOpcion::lockForUpdate()->findOrFail($detalleOpcion->modificador_opcion_id);
                     if ($opcion->maneja_stock && $opcion->stock !== null) {
                         abort_if($opcion->stock < $detalle->cantidad, 422, "No hay stock suficiente de {$opcion->nombre}.");
                         $opcion->decrement('stock', $detalle->cantidad);
                     }
+                    $opciones->put($opcion->id, $opcion);
                 }
+                $costo = CosteoProductoService::captura($producto, $detalle->opciones->pluck('modificador_opcion_id')->all(), $opciones);
+                if ($costo) $detalle->fill($costo)->saveQuietly();
             }
             $orden->update(['user_id' => auth('api')->id(), 'estado_solicitud' => 'aceptada', 'solicitud_revisada_por' => auth('api')->id(), 'solicitud_revisada_en' => now(), 'motivo_rechazo' => null]);
             ReservaStock::where('sesion_id', $orden->codigo_publico)->delete();
@@ -289,6 +299,7 @@ class SolicitudPreordenController extends Controller
             $producto = Producto::find($productoId);
             if ($producto?->maneja_stock && $producto->stock !== null) event(new StockActualizadoEvent($producto->id, (int) $producto->stock));
         }
+        app(\App\Services\PreordenAsignacionService::class)->asegurarAsignacion($orden->id);
         event(new PreordenActualizadaEvent($orden, 'solicitud_aceptada'));
         return response()->json(['message' => 'Solicitud aceptada como preorden programada.']);
     }

@@ -46,7 +46,8 @@ class DashboardController extends Controller
             ->where('fecha_apertura', '<=', $hasta)
             ->where(fn (Builder $query) => $query->whereNull('fecha_cierre')->orWhere('fecha_cierre', '>=', $desde));
         $cajaIds = (clone $cajasPeriodo)->pluck('id');
-        $montoApertura = (float) (clone $cajasPeriodo)->sum('monto_apertura');
+        // Solo aperturas realizadas en el período; una caja antigua cerrada hoy no aporta otra apertura.
+        $montoApertura = (float) (clone $cajasPeriodo)->whereBetween('fecha_apertura', [$desde, $hasta])->sum('monto_apertura');
         $ingresosCaja = (float) MovimientoCaja::query()->whereIn('caja_id', $cajaIds)
             ->where('estado', 'ACTIVO')->where('tipo', 'INGRESO')->whereBetween('created_at', [$desde, $hasta])->sum('monto');
         $retirosCaja = (float) MovimientoCaja::query()->whereIn('caja_id', $cajaIds)
@@ -129,6 +130,7 @@ class DashboardController extends Controller
                 'servicio_pendientes' => (clone $ordenesOperativas)->count(),
                 'preordenes_programadas' => Orden::where('tipo_flujo', 'preorden')
                     ->where('estado_preorden', 'programada')
+                    ->where('estado', '!=', 'cancelado')
                     ->where(fn ($query) => $query->whereNull('estado_solicitud')->orWhere('estado_solicitud', 'aceptada'))
                     ->whereBetween('fecha_programada', [$desde, $hasta])->count(),
             ],

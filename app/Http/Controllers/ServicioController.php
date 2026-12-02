@@ -38,6 +38,7 @@ class ServicioController extends Controller
         ])['fecha'] ?? now()->toDateString();
         $usuario = $this->usuarioConAcceso();
         $esMesero = $this->esMesero($usuario);
+        $modoLogros = app(\App\Services\ConfiguracionService::class)->modoLogrosHabilitado();
         if ($this->esSesionServicio()) {
             $this->asegurarMesero($usuario);
         }
@@ -49,9 +50,10 @@ class ServicioController extends Controller
             );
             $estadoDisponibilidad = $asignacionAutomatica->estadoDisponibilidad($usuario->id);
         }
+        app(\App\Services\PreordenAsignacionService::class)->asegurarAsignacion();
         $base = Orden::with([
-            'mesa:id,numero', 'cliente', 'detalles.producto:id,nombre,categoria_id', 'detalles.producto.categoria:id,nombre,parent_id', 'detalles.producto.categoria.parent:id,nombre',
-            'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,color_fondo,estacion_id', 'detalles.estadosEstacion', 'detalles.historialCambios.user:id,name',
+            'mesa:id,numero', 'cliente', 'detalles.producto:id,nombre,categoria_id,imagen', 'detalles.producto.categoria:id,nombre,parent_id', 'detalles.producto.categoria.parent:id,nombre',
+            'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,nombre,color_fondo,estacion_id', 'detalles.combinacion.opciones.modificador', 'detalles.estadosEstacion', 'detalles.historialCambios.user:id,name',
             'historialCambios',
             'mesero:id,name', 'asignacionesServicio.mesero:id,name',
             'pagos:id,id_orden,monto_pagado', 'deliveryCambioPreparadoPor:id,name',
@@ -62,11 +64,11 @@ class ServicioController extends Controller
 
         $ordenes = (clone $base)->get();
         $kds->sincronizar($ordenes->pluck('detalles')->flatten());
-        $ordenes->load('detalles.estadosEstacion');
+        $ordenes->load('detalles.combinacion.opciones.modificador', 'detalles.estadosEstacion');
 
         $entregadas = Orden::with([
-                'mesa:id,numero', 'cliente', 'detalles.producto:id,nombre,categoria_id', 'detalles.producto.categoria:id,nombre,parent_id', 'detalles.producto.categoria.parent:id,nombre',
-                'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,color_fondo,estacion_id', 'detalles.estadosEstacion', 'detalles.historialCambios.user:id,name',
+                'mesa:id,numero', 'cliente', 'detalles.producto:id,nombre,categoria_id,imagen', 'detalles.producto.categoria:id,nombre,parent_id', 'detalles.producto.categoria.parent:id,nombre',
+                'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,nombre,color_fondo,estacion_id', 'detalles.combinacion.opciones.modificador', 'detalles.estadosEstacion', 'detalles.historialCambios.user:id,name',
                 'historialCambios',
                 'mesero:id,name', 'asignacionesServicio.mesero:id,name',
                 'pagos:id,id_orden,monto_pagado', 'deliveryCambioPreparadoPor:id,name',
@@ -74,13 +76,19 @@ class ServicioController extends Controller
                 ->where('estado', 'entregado')
                 ->latest('entregada_en')->get();
 
-        $preordenes = Orden::with([
-            'mesa:id,numero', 'cliente', 'detalles.producto:id,nombre,categoria_id', 'detalles.producto.categoria:id,nombre,parent_id', 'detalles.producto.categoria.parent:id,nombre',
-            'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,color_fondo,estacion_id',
-        ])->where('tipo_flujo', 'preorden')->where('estado_preorden', 'programada')
+        $consultaPreordenes = Orden::with([
+            'mesero:id,name',
+            'mesa:id,numero', 'cliente', 'detalles.producto:id,nombre,categoria_id,imagen', 'detalles.producto.categoria:id,nombre,parent_id', 'detalles.producto.categoria.parent:id,nombre',
+            'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,nombre,color_fondo,estacion_id',
+        ])->where('tipo_flujo', 'preorden')->where('estado_preorden', 'programada')->where('estado', '!=', 'cancelado')
             ->where(fn ($query) => $query->whereNull('estado_solicitud')->orWhere('estado_solicitud', 'aceptada'))
-            ->whereDate('fecha_programada', $fecha)
-            ->orderBy('fecha_programada')->get();
+            ;
+        $preordenes = (clone $consultaPreordenes)->whereDate('fecha_programada', now()->toDateString())->orderBy('fecha_programada')->get();
+        $misPreordenes = $esMesero ? (clone $consultaPreordenes)->where('mesero_id', $usuario->id)->whereDate('fecha_programada', now()->toDateString())->orderBy('fecha_programada')->get() : collect();
+
+        foreach ($ordenes->concat($entregadas) as $orden) {
+            app(\App\Services\ServicioAyudasService::class)->recuperarAnteriores($orden);
+        }
 
         $fichasOrdenesActivas = $ordenes->flatMap(fn ($orden) => $this->fichasDeOrden($orden));
         $fichasActivas = $fichasOrdenesActivas->where('estado', '!=', 'entregado')->values();
@@ -88,6 +96,7 @@ class ServicioController extends Controller
             ->concat($fichasOrdenesActivas->where('estado', 'entregado'))->values();
 
         return response()->json([
+            'cola_estaciones' => app(\App\Services\ServicioColaEstacionesService::class)->construir($ordenes, $fichasActivas),
             'disponibles' => $fichasActivas->whereNull('mesero_id')->values(),
             'mis_fichas' => $esMesero
                 ? $fichasActivas->where('mesero_id', $usuario->id)->values()
@@ -100,7 +109,11 @@ class ServicioController extends Controller
                     : (int) ($ficha['mesero_id'] ?? 0) === (int) $usuario->id;
             })->values(),
             'preordenes_programadas' => $preordenes->map(fn ($orden) => $this->fichaPreorden($orden))->values(),
+            'mis_preordenes_programadas' => $misPreordenes->map(fn ($orden) => $this->fichaPreorden($orden))->values(),
             'disponibilidad' => $estadoDisponibilidad,
+            'ayudas_pendientes' => $esMesero ? app(\App\Services\ServicioAyudasService::class)->notificaciones($usuario->id) : [],
+            'modo_logros_habilitado' => $modoLogros,
+            'logros' => $esMesero && $modoLogros ? app(\App\Services\ServicioLogrosService::class)->resumen($usuario->id, $fecha) : null,
         ]);
     }
 
@@ -108,7 +121,7 @@ class ServicioController extends Controller
     {
         $mesero = $this->meseroServicio();
         $destinoSolicitado = $request?->validate([
-            'destino_entrega' => ['nullable', 'in:mesa,llevar'],
+            'destino_entrega' => ['nullable', 'in:mesa,llevar,delivery'],
         ])['destino_entrega'] ?? null;
         [$orden, $recomendacion, $destino] = DB::transaction(function () use ($orden, $mesero, $destinoSolicitado) {
             // Bloquear al usuario primero serializa dos tomas simultáneas de fichas distintas.
@@ -155,7 +168,7 @@ class ServicioController extends Controller
                 abort(409, ($estadoApoyo['llevando_por'] ?? 'Otro mesero').' ya está llevando esta ficha como apoyo.');
             }
 
-            $activas = Orden::where('mesero_id', $mesero->id)
+            $activas = Orden::operativas()->where('mesero_id', $mesero->id)
                 ->whereNotIn('estado', ['entregado', 'cancelado'])
                 ->lockForUpdate()->get(['id'])->count();
             $orden->update(['mesero_id' => $mesero->id, 'tomada_en' => now()]);
@@ -172,7 +185,7 @@ class ServicioController extends Controller
     {
         $mesero = $this->meseroServicio();
         $destino = $request->validate([
-            'destino_entrega' => ['required', 'in:mesa,llevar'],
+            'destino_entrega' => ['required', 'in:mesa,llevar,delivery'],
         ])['destino_entrega'];
         $this->asegurarOrdenOperativa($orden);
         abort_if(in_array($orden->estado, ['entregado', 'cancelado'], true), 422, 'La ficha ya está cerrada.');
@@ -196,10 +209,10 @@ class ServicioController extends Controller
         $mesero = $this->meseroServicio();
         $datos = $request->validate([
             'accion' => ['required', 'in:llevar,cancelar,entregar'],
-            'destino_entrega' => ['nullable', 'in:mesa,llevar'],
+            'destino_entrega' => ['nullable', 'in:mesa,llevar,delivery'],
         ]);
         $accion = $datos['accion'];
-        $destino = $datos['destino_entrega'] ?? (($orden->tipo_orden ?: 'dine-in') === 'dine-in' ? 'mesa' : 'llevar');
+        $destino = $datos['destino_entrega'] ?? $this->destinoPredeterminado($orden);
         $orden = DB::transaction(function () use ($orden, $mesero, $accion, $kds, $destino) {
             $orden = Orden::lockForUpdate()->findOrFail($orden->id);
             $this->asegurarOrdenOperativa($orden);
@@ -269,10 +282,11 @@ class ServicioController extends Controller
         ]);
     }
 
-    public function confirmarDetalle(OrdenDetalle $detalle, KdsEstacionService $kds)
+    public function confirmarDetalle(OrdenDetalle $detalle, KdsEstacionService $kds, ?Request $request = null)
     {
         $mesero = $this->meseroServicio();
-        $orden = DB::transaction(function () use ($detalle, $mesero, $kds) {
+        $comoAyuda = ($request ?? request())->boolean('como_ayuda');
+        $orden = DB::transaction(function () use ($detalle, $mesero, $kds, $comoAyuda) {
             $ordenBloqueada = Orden::lockForUpdate()->findOrFail($detalle->orden_id);
             $detalle = OrdenDetalle::with('orden')->lockForUpdate()->findOrFail($detalle->id);
             $this->asegurarOrdenOperativa($detalle->orden);
@@ -284,7 +298,14 @@ class ServicioController extends Controller
             abort_if($estado['entregado_por_id'], 409, 'Este producto ya fue entregado.');
             abort_if($estado['llevando_por_id'] && $estado['llevando_por_id'] !== $mesero->id, 409, 'Otro mesero está llevando este producto.');
             abort_if(in_array($ordenBloqueada->estado, ['entregado', 'cancelado'], true), 422, 'La ficha ya está cerrada.');
+            if ($comoAyuda) {
+                $ordenBloqueada->loadMissing(['detalles', 'asignacionesServicio']);
+                $destino = $detalle->destino_entrega ?? $this->destinoPredeterminado($ordenBloqueada);
+                $responsable = $this->responsableFichaId($ordenBloqueada, $destino);
+                abort_unless($responsable && $responsable !== (int) $mesero->id, 409, 'La asignación de esta ficha cambió. Actualiza Ayudar.');
+            }
             $kds->sincronizarDetalle($detalle);
+            // Confirmar una entrega física desde Ayudar sincroniza estaciones igual que Mis fichas.
             $estadoAnterior = $this->estadoAnteriorEntrega($detalle);
             $detalle->estadosEstacion()->update(['estado' => 'servido', 'fecha_servido' => now()]);
             $detalle->update(['estado_cocina' => 'servido', 'fecha_servido' => now()]);
@@ -349,6 +370,47 @@ class ServicioController extends Controller
         ]);
     }
 
+    public function resolverAyuda(Request $request, Orden $orden)
+    {
+        $mesero = $this->meseroServicio();
+        $data = $request->validate([
+            'destino_entrega' => ['required', 'in:mesa,llevar,delivery'],
+            'ayudante_id' => ['required', 'integer', 'min:1'],
+            'confirmada' => ['required', 'boolean'],
+        ]);
+        $data['confirmada'] = $request->boolean('confirmada');
+        DB::transaction(function () use ($orden, $mesero, $data) {
+            $orden = Orden::lockForUpdate()->findOrFail($orden->id);
+            abort_if((int) $data['ayudante_id'] === (int) $mesero->id, 422, 'No puedes revisar una ayuda propia.');
+            $ayuda = HistorialCambioOrden::where('orden_id', $orden->id)
+                ->where('user_id', $data['ayudante_id'])
+                ->where('datos_nuevo->origen', 'servicio_ayuda_automatica')
+                ->where('datos_nuevo->destino_entrega', $data['destino_entrega'])->first();
+            $resuelta = HistorialCambioOrden::where('orden_id', $orden->id)
+                ->where('datos_nuevo->origen', 'servicio_ayuda')
+                ->where('datos_nuevo->destino_entrega', $data['destino_entrega'])
+                ->where('datos_nuevo->ayudante_id', (int) $data['ayudante_id'])->first();
+            $responsableId = $ayuda?->datos_nuevo['responsable_id'] ?? $resuelta?->user_id;
+            abort_unless((int) $responsableId === (int) $mesero->id, 403, 'Solo el responsable de esta ayuda puede revisarla.');
+            if ($resuelta) {
+                abort_unless(($resuelta->datos_nuevo['accion'] === 'confirmar') === $data['confirmada'], 409, 'Esta ayuda ya fue revisada. Actualiza las notificaciones.');
+                return;
+            }
+            abort_unless($ayuda && app(\App\Services\ServicioAyudasService::class)->creditos()->where('h.id', $ayuda->id)->exists(), 422, 'Esta ayuda ya no está pendiente de revisión.');
+            HistorialCambioOrden::create([
+                'orden_id' => $orden->id, 'user_id' => $mesero->id, 'tipo_cambio' => 'estado_cambiado',
+                'datos_nuevo' => [
+                    'origen' => 'servicio_ayuda', 'accion' => $data['confirmada'] ? 'confirmar' : 'rechazar',
+                    'destino_entrega' => $data['destino_entrega'], 'ayudante_id' => (int) $data['ayudante_id'],
+                ],
+            ]);
+            $fecha = $ayuda->created_at->toDateString();
+            DB::afterCommit(fn () => app(\App\Services\ServicioLogrosService::class)->invalidar((int) $data['ayudante_id'], $fecha));
+        });
+        $this->notificar($orden, 'colaboracion');
+        return response()->json(['message' => $data['confirmada'] ? 'Notificación revisada.' : 'Ayuda rechazada. Se retiraron 0,5 puntos.']);
+    }
+
     public function colaborar(Request $request, OrdenDetalle $detalle, KdsEstacionService $kds)
     {
         $mesero = $this->meseroServicio();
@@ -405,7 +467,7 @@ class ServicioController extends Controller
     {
         $mesero = $this->meseroServicio();
         $destinoSolicitado = $request?->validate([
-            'destino_entrega' => ['nullable', 'in:mesa,llevar'],
+            'destino_entrega' => ['nullable', 'in:mesa,llevar,delivery'],
         ])['destino_entrega'] ?? null;
         [$orden, $destino] = DB::transaction(function () use ($orden, $mesero, $destinoSolicitado) {
             $orden = Orden::with(['detalles.historialCambios.user', 'asignacionesServicio'])->lockForUpdate()->findOrFail($orden->id);
@@ -437,6 +499,7 @@ class ServicioController extends Controller
         $mesero = $this->meseroServicio();
         $asignadas = app(ServicioAsignacionAutomaticaService::class)
             ->registrarYAsignar($mesero, $this->sessionIdActual($mesero));
+        app(\App\Services\PreordenAsignacionService::class)->asegurarAsignacion();
         $this->notificarAsignaciones($asignadas);
 
         return response()->json([
@@ -470,10 +533,12 @@ class ServicioController extends Controller
     {
         $mesero = $this->meseroServicio();
         $payload = JWTAuth::getPayload();
-        $ordenes = Orden::where('mesero_id', $mesero->id)
+        $ordenes = Orden::where(fn ($q) => $q->where(fn ($operativas) => $operativas->operativas())
+            ->orWhere(fn ($pre) => $pre->where('tipo_flujo', 'preorden')->where('estado_preorden', 'programada')->whereDate('fecha_programada', '>=', now()->toDateString())))
+            ->where('mesero_id', $mesero->id)
             ->whereNotIn('estado', ['entregado', 'cancelado'])->get();
         $asignacionesMixtas = OrdenServicioAsignacion::where('mesero_id', $mesero->id)
-            ->whereHas('orden', fn ($query) => $query->whereNotIn('estado', ['entregado', 'cancelado']))
+            ->whereHas('orden', fn ($query) => $query->operativas()->whereNotIn('estado', ['entregado', 'cancelado']))
             ->get();
         $cantidadFichas = $ordenes->count() + $asignacionesMixtas->count();
 
@@ -485,16 +550,20 @@ class ServicioController extends Controller
             ], 409);
         }
 
+        // Evita recibir otra asignación entre la liberación y el cierre de presencia.
+        app(ServicioAsignacionAutomaticaService::class)->pausarMesero($mesero->id);
         if ($cantidadFichas > 0) {
             $ordenes = DB::transaction(function () use ($mesero) {
-                $bloqueadas = Orden::where('mesero_id', $mesero->id)
+                $bloqueadas = Orden::where(fn ($q) => $q->where(fn ($operativas) => $operativas->operativas())
+                    ->orWhere(fn ($pre) => $pre->where('tipo_flujo', 'preorden')->where('estado_preorden', 'programada')->whereDate('fecha_programada', '>=', now()->toDateString())))
+                    ->where('mesero_id', $mesero->id)
                     ->whereNotIn('estado', ['entregado', 'cancelado'])->lockForUpdate()->get();
                 foreach ($bloqueadas as $orden) {
                     $this->registrarLiberacion($orden, $mesero->id, 'cierre_sesion');
                     $orden->update(['mesero_id' => null, 'tomada_en' => null]);
                 }
                 $asignaciones = OrdenServicioAsignacion::where('mesero_id', $mesero->id)
-                    ->whereHas('orden', fn ($query) => $query->whereNotIn('estado', ['entregado', 'cancelado']))
+                    ->whereHas('orden', fn ($query) => $query->operativas()->whereNotIn('estado', ['entregado', 'cancelado']))
                     ->lockForUpdate()->get();
                 $ordenesMixtas = Orden::whereIn('id', $asignaciones->pluck('orden_id'))->get();
                 OrdenServicioAsignacion::whereIn('id', $asignaciones->pluck('id'))->delete();
@@ -516,40 +585,49 @@ class ServicioController extends Controller
         } catch (\Throwable $e) {
             Log::warning('No se pudo notificar el cierre de Servicio.', ['user_id' => $mesero->id, 'error' => $e->getMessage()]);
         }
-        foreach ($ordenes as $orden) $this->notificar($orden, 'liberada');
+        foreach ($ordenes as $orden) {
+            $this->notificar($orden, 'liberada');
+            if ($orden->tipo_flujo === 'preorden' && $orden->estado_preorden === 'programada') {
+                try { event(new \App\Events\PreordenActualizadaEvent($orden, 'preorden_liberada')); }
+                catch (\Throwable $e) { Log::warning('Preorden liberada sin aviso.', ['orden_id' => $orden->id]); }
+            }
+        }
+        app(\App\Services\PreordenAsignacionService::class)->asegurarAsignacion();
         app()->terminating(fn () => app(ServicioTrabajoWebPushService::class)->syncForUser((int) $mesero->id));
         $this->notificarAsignaciones($asignacion->reasignarDisponibles());
 
         return response()->json(['message' => 'Sesión cerrada y fichas liberadas.']);
     }
 
-    public function entregar(Orden $orden, ?Request $request = null)
+    public function entregar(Orden $orden, Request $request)
     {
-        $destino = $request?->validate(['destino_entrega' => ['nullable', 'in:mesa,llevar']])['destino_entrega'] ?? null;
+        $destino = $request->validate(['destino_entrega' => ['nullable', 'in:mesa,llevar,delivery']])['destino_entrega'] ?? null;
         return $this->completarEntrega($orden, false, $destino);
     }
 
-    public function entregarCompleta(Orden $orden, ?Request $request = null)
+    public function entregarCompleta(Orden $orden, Request $request)
     {
-        $destino = $request?->validate(['destino_entrega' => ['nullable', 'in:mesa,llevar']])['destino_entrega'] ?? null;
+        $destino = $request->validate(['destino_entrega' => ['nullable', 'in:mesa,llevar,delivery']])['destino_entrega'] ?? null;
         return $this->completarEntrega($orden, true, $destino);
     }
 
     private function completarEntrega(Orden $orden, bool $incluirCubiertos, ?string $destino)
     {
         $mesero = $this->meseroServicio();
-        $destino ??= ($orden->tipo_orden ?: 'dine-in') === 'dine-in' ? 'mesa' : 'llevar';
-        $orden = DB::transaction(function () use ($orden, $mesero, $incluirCubiertos, $destino) {
-            $orden = Orden::with(['detalles.estadosEstacion', 'asignacionesServicio'])->lockForUpdate()->findOrFail($orden->id);
+        $destinoExplicito = $destino !== null;
+        $destino ??= $this->destinoPredeterminado($orden);
+        $orden = DB::transaction(function () use ($orden, $mesero, $incluirCubiertos, $destino, $destinoExplicito) {
+            $orden = Orden::with(['detalles.combinacion.opciones.modificador', 'detalles.estadosEstacion', 'asignacionesServicio'])->lockForUpdate()->findOrFail($orden->id);
             $this->asegurarOrdenOperativa($orden);
+            abort_if(!$destinoExplicito && $this->esPedidoMixto($orden), 422, 'Actualiza Servicio y selecciona la parte del pedido que deseas entregar.');
             abort_unless($this->responsableFichaId($orden, $destino) === $mesero->id, 403, 'Esta ficha no está asignada al usuario.');
             if ($orden->estado === 'entregado') return $orden;
             abort_if(in_array($orden->estado, ['entregado', 'cancelado'], true), 422, 'La ficha ya está cerrada.');
             $detallesGrupo = $orden->detalles->filter(fn ($detalle) => ($detalle->destino_entrega
-                ?? ($orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar')) === $destino);
+                ?? $this->destinoPredeterminado($orden)) === $destino);
             abort_if($detallesGrupo->isEmpty(), 422, 'Esta parte del pedido ya no tiene productos.');
             abort_if($detallesGrupo->contains(fn ($detalle) => app(ServicioColaboracionService::class)->estado($detalle)['llevando_por_id'] !== null), 409, 'Hay productos en camino. Confirma su entrega antes de cerrar la ficha.');
-            abort_unless($destino === 'llevar' || $incluirCubiertos || $orden->cubiertos_entregados, 422, 'Marca los cubiertos como entregados antes de cerrar la ficha.');
+            abort_unless($destino !== 'mesa' || $incluirCubiertos || $orden->cubiertos_entregados, 422, 'Marca los cubiertos como entregados antes de cerrar la ficha.');
             if ($incluirCubiertos) {
                 // Este atajo es una confirmación operativa del mesero: si Cocina o
                 // Parrilla no alcanzaron a marcar, conserva sus estados anteriores
@@ -557,9 +635,9 @@ class ServicioController extends Controller
                 foreach ($detallesGrupo as $detalle) {
                     app(KdsEstacionService::class)->sincronizarDetalle($detalle);
                 }
-                $orden->load('detalles.estadosEstacion');
+                $orden->load('detalles.combinacion.opciones.modificador', 'detalles.estadosEstacion');
                 $detallesGrupo = $orden->detalles->filter(fn ($detalle) => ($detalle->destino_entrega
-                    ?? ($orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar')) === $destino);
+                    ?? $this->destinoPredeterminado($orden)) === $destino);
             } else {
                 $todosListos = $detallesGrupo->isNotEmpty() && $detallesGrupo->every(fn ($detalle) =>
                     $detalle->estadosEstacion->isNotEmpty()
@@ -602,6 +680,39 @@ class ServicioController extends Controller
             'destino_entrega' => $destino,
             'cubiertos_entregados' => (bool) $orden->cubiertos_entregados,
         ]);
+    }
+
+    public function actualizarDestino(Request $request, Orden $orden)
+    {
+        $user = $this->meseroServicio();
+        $data = $request->validate(['destino' => 'required|in:mesa,llevar,delivery', 'destino_actual' => 'required|in:mesa,llevar,delivery']);
+        $orden = DB::transaction(function () use ($orden, $user, $data) {
+            $orden = Orden::lockForUpdate()->findOrFail($orden->id);
+            $this->asegurarOrdenOperativa($orden);
+            abort_if(in_array($orden->estado, ['cancelado', 'entregado'], true), 422, 'La ficha ya no admite cambios de destino.');
+            abort_unless((int) $orden->mesero_id === (int) $user->id, 403, 'Solo el mesero responsable puede cambiar el destino.');
+            $detalles = $orden->detalles()->lockForUpdate()->get();
+            $orden->setRelation('detalles', $detalles);
+            abort_if($detalles->isEmpty(), 422, 'El pedido no tiene productos.');
+            abort_if($this->esPedidoMixto($orden), 422, 'El pedido es mixto. Cambia sus destinos desde Editar pedido.');
+            $actual = $detalles->first()->destino_entrega ?: $this->destinoPredeterminado($orden);
+            abort_unless($actual === $data['destino_actual'], 409, 'El destino cambió. Actualiza la ficha antes de continuar.');
+            if ($actual === $data['destino']) return $orden;
+            $colaboracion = app(ServicioColaboracionService::class);
+            abort_if($detalles->contains(fn ($d) => !empty($colaboracion->estado($d)['llevando_por_id'])), 422, 'Hay productos en traslado. Finaliza o cancela su traslado antes de cambiar el destino.');
+            $antes = $orden->only(['tipo_orden', 'mesa_id']);
+            // Actualizar únicamente el destino evita reejecutar la preparación o descontar stock.
+            $orden->detalles()->update(['destino_entrega' => $data['destino']]);
+            app(\App\Services\OrdenDestinoService::class)->sincronizar($orden);
+            $orden->update(['version' => ($orden->version ?? 0) + 1]);
+            HistorialCambioOrden::create(['orden_id' => $orden->id, 'user_id' => $user->id, 'tipo_cambio' => 'estado_cambiado',
+                'datos_anterior' => [...$antes, 'destino_entrega' => $actual],
+                'datos_nuevo' => ['origen' => 'servicio_destino', 'accion' => 'cambiar_destino', 'destino_entrega' => $data['destino'], 'tipo_orden' => $orden->tipo_orden],
+            ]);
+            return $orden;
+        });
+        $this->notificarTrasRespuesta($orden, 'destino');
+        return response()->json(['message' => 'Destino actualizado.', 'orden_id' => $orden->id, 'tipo_orden' => $orden->tipo_orden]);
     }
 
     public function actualizarMesa(Request $request, Orden $orden)
@@ -677,9 +788,9 @@ class ServicioController extends Controller
     private function fichasDeOrden(Orden $orden)
     {
         $destinos = $orden->detalles->map(fn ($detalle) => $detalle->destino_entrega
-            ?? ($orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar'))->unique()->values();
+            ?? $this->destinoPredeterminado($orden))->unique()->values();
         if ($destinos->isEmpty()) {
-            $destinos = collect([$orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar']);
+            $destinos = collect([$this->destinoPredeterminado($orden)]);
         }
         return $destinos->map(fn (string $destino) => $this->ficha($orden, $destino));
     }
@@ -687,8 +798,8 @@ class ServicioController extends Controller
     private function ficha(Orden $orden, ?string $destino = null): array
     {
         $destinosOrden = $orden->detalles->map(fn ($detalle) => $detalle->destino_entrega
-            ?? ($orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar'))->unique();
-        $destino ??= $destinosOrden->first() ?? ($orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar');
+            ?? $this->destinoPredeterminado($orden))->unique();
+        $destino ??= $destinosOrden->first() ?? $this->destinoPredeterminado($orden);
         $esMixta = $destinosOrden->count() > 1;
         $asignacion = $esMixta
             ? $orden->asignacionesServicio->firstWhere('destino_entrega', $destino)
@@ -696,16 +807,18 @@ class ServicioController extends Controller
         $meseroId = $esMixta ? $asignacion?->mesero_id : $orden->mesero_id;
         $meseroNombre = $esMixta ? $asignacion?->mesero?->name : $orden->mesero?->name;
         $detalles = $orden->detalles->filter(fn ($detalle) => ($detalle->destino_entrega
-            ?? ($orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar')) === $destino)->map(function ($detalle) {
+            ?? $this->destinoPredeterminado($orden)) === $destino)->map(function ($detalle) {
             $listo = $detalle->estadosEstacion->isNotEmpty()
                 && $detalle->estadosEstacion->every(fn ($estado) => in_array($estado->estado, self::ESTADOS_LISTOS, true));
             return [
                 'id' => $detalle->id, 'cantidad' => $detalle->cantidad, 'producto' => $detalle->producto?->nombre,
+                'producto_id' => $detalle->producto_id, 'imagen_url' => $detalle->producto?->imagen_url,
                 'categoria' => $detalle->producto?->categoria?->parent?->nombre ?? $detalle->producto?->categoria?->nombre ?? 'Sin categoría',
                 'precio_unitario' => (float) $detalle->precio_unitario,
                 'nota' => $detalle->nota, 'listo' => $listo,
                 ...app(ServicioColaboracionService::class)->estado($detalle),
                 'opciones' => $detalle->opciones->pluck('modificadorOpcion.nombre')->filter()->values(),
+                'opciones_resumen' => app(\App\Services\ServicioGuarnicionesService::class)->resumir($detalle),
                 'opciones_estilo' => $detalle->opciones->map(fn ($opcion) => [
                     'nombre' => $opcion->modificadorOpcion?->nombre,
                     'color_fondo' => $opcion->modificadorOpcion?->modificador?->color_fondo,
@@ -725,30 +838,46 @@ class ServicioController extends Controller
         $apoyoPorId = $esApoyoCompleto ? (int) $transportistasApoyo->first() : null;
         $apoyoPor = $esApoyoCompleto ? $pendientesApoyo->first()['llevando_por'] : null;
         $apoyoHasta = $esApoyoCompleto ? $pendientesApoyo->first()['llevando_hasta'] : null;
-        $esDelivery = $orden->tipo_orden === 'delivery';
+        $esDelivery = $destino === 'delivery';
         $saldo = $esDelivery ? round((float) $orden->saldo_pendiente, 2) : null;
         $montoEsperado = $esDelivery && $orden->delivery_monto_esperado !== null
             ? round((float) $orden->delivery_monto_esperado, 2)
             : null;
         // Cocina y Parrilla usan `servido` para indicar que terminaron su parte.
         // Una ficha solo deja Servicio cuando un mesero registró la entrega real.
+        // Un cierre de Servicio no cubre unidades agregadas después al mismo destino.
+        $idsDetallesGrupo = $detalles->pluck('id');
+        $ultimoAdicionalId = $orden->historialCambios
+            ->filter(fn ($cambio) => $cambio->tipo_cambio === 'detalle_agregado'
+                && $idsDetallesGrupo->contains($cambio->orden_detalle_id ?? ($cambio->datos_nuevo['detalle_id'] ?? null)))
+            ->max('id') ?? 0;
         $grupoEntregado = $orden->estado === 'entregado'
-            || $orden->historialCambios->contains(function ($cambio) use ($destino) {
+            || ($detalles->isNotEmpty() && $pendientesApoyo->isEmpty()
+                && $orden->historialCambios->contains(function ($cambio) use ($destino, $ultimoAdicionalId) {
                 $datos = $cambio->datos_nuevo ?? [];
                 return $cambio->orden_detalle_id === null
                     && ($datos['origen'] ?? null) === 'servicio_ficha'
                     && ($datos['accion'] ?? null) === 'entregar'
-                    && ($datos['destino_entrega'] ?? null) === $destino;
-            });
-        $tipoVisual = $orden->tipo_orden === 'dine-in' && $destino === 'llevar' ? 'to-go' : $orden->tipo_orden;
+                    && ($datos['destino_entrega'] ?? null) === $destino
+                    && (int) $cambio->id > (int) $ultimoAdicionalId;
+            }));
+        $tipoVisual = match ($destino) {
+            'mesa' => 'dine-in',
+            'llevar' => 'to-go',
+            'delivery' => 'delivery',
+        };
         return [
             'id' => $orden->id, 'numero_orden' => $orden->numero_orden, 'created_at' => $orden->created_at,
             'ficha_clave' => $orden->id.'-'.$destino,
             'destino_entrega' => $destino,
             'es_mixta' => $esMixta,
-            'sufijo_ficha' => $esMixta ? ($destino === 'mesa' ? 'A' : 'B') : null,
+            'sufijo_ficha' => $esMixta ? match ($destino) {
+                'mesa' => 'A',
+                'llevar' => 'B',
+                'delivery' => 'C',
+            } : null,
             'entregada_en' => $orden->entregada_en?->toIso8601String(),
-            'cubiertos_entregados' => $destino === 'llevar' ? true : (bool) $orden->cubiertos_entregados,
+            'cubiertos_entregados' => $destino !== 'mesa' ? true : (bool) $orden->cubiertos_entregados,
             'mesa' => $orden->mesa?->numero, 'cliente' => $orden->cliente?->nombre, 'cliente_id' => $orden->cliente_id,
             'observaciones' => $orden->comentarioGeneral(),
             'ubicacion_entrega' => $this->ubicacionEntrega($orden),
@@ -783,6 +912,11 @@ class ServicioController extends Controller
         return [
             'id' => $orden->id,
             'numero_orden' => $orden->numero_orden,
+            'mesero_id' => $orden->mesero_id,
+            'mesero' => $orden->mesero?->name,
+            'tipo_flujo' => 'preorden',
+            'created_at' => $orden->created_at,
+            'tomada_en' => $orden->tomada_en,
             'mesa' => $orden->mesa?->numero,
             'cliente' => $orden->cliente?->nombre,
             'cliente_id' => $orden->cliente_id,
@@ -795,10 +929,13 @@ class ServicioController extends Controller
                 'id' => $detalle->id,
                 'cantidad' => $detalle->cantidad,
                 'producto' => $detalle->producto?->nombre,
+                'producto_id' => $detalle->producto_id,
+                'imagen_url' => $detalle->producto?->imagen_url,
                 'categoria' => $detalle->producto?->categoria?->parent?->nombre ?? $detalle->producto?->categoria?->nombre ?? 'Sin categoría',
                 'precio_unitario' => (float) $detalle->precio_unitario,
                 'nota' => $detalle->nota,
                 'opciones' => $detalle->opciones->pluck('modificadorOpcion.nombre')->filter()->values(),
+                'opciones_resumen' => app(\App\Services\ServicioGuarnicionesService::class)->resumir($detalle),
                 'opciones_estilo' => $detalle->opciones->map(fn ($opcion) => [
                     'nombre' => $opcion->modificadorOpcion?->nombre,
                     'color_fondo' => $opcion->modificadorOpcion?->modificador?->color_fondo,
@@ -814,7 +951,9 @@ class ServicioController extends Controller
 
     private function ubicacionEntrega(Orden $orden): ?array
     {
-        if ($orden->tipo_orden !== 'delivery' || !$orden->cliente) return null;
+        $incluyeDelivery = $orden->tipo_orden === 'delivery'
+            || $orden->detalles->contains(fn ($detalle) => $detalle->destino_entrega === 'delivery');
+        if (!$incluyeDelivery || !$orden->cliente) return null;
         return [
             'direccion' => $orden->cliente->direccion,
             'referencia' => $orden->cliente->referencia_ubicacion,
@@ -832,12 +971,21 @@ class ServicioController extends Controller
     private function esPedidoMixto(Orden $orden): bool
     {
         return $orden->detalles->map(fn ($detalle) => $detalle->destino_entrega
-            ?? ($orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar'))->unique()->count() > 1;
+            ?? $this->destinoPredeterminado($orden))->unique()->count() > 1;
     }
 
     private function destinoFicha(Orden $orden, ?string $destino): string
     {
-        return $destino ?? ($orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar');
+        return $destino ?? $this->destinoPredeterminado($orden);
+    }
+
+    private function destinoPredeterminado(Orden $orden): string
+    {
+        return match ($orden->tipo_orden ?: 'dine-in') {
+            'delivery' => 'delivery',
+            'to-go' => 'llevar',
+            default => 'mesa',
+        };
     }
 
     private function destinoFichaParaTomar(Orden $orden, ?string $destino): string
@@ -876,7 +1024,7 @@ class ServicioController extends Controller
         })->values();
         if ($activos->count() === 1) return (string) $activos->first();
 
-        abort(422, 'Actualiza la pantalla para elegir si deseas liberar la ficha A o B.');
+        abort(422, 'Actualiza la pantalla para elegir la ficha que deseas liberar.');
     }
 
     private function responsableFichaId(Orden $orden, string $destino): ?int
@@ -914,6 +1062,7 @@ class ServicioController extends Controller
         ], [
             'user_id' => $usuarioId,
         ]);
+        DB::afterCommit(fn () => app(\App\Services\ServicioLogrosService::class)->invalidar($usuarioId));
         $orden->unsetRelation('historialCambios');
         $orden->load('historialCambios');
     }
@@ -1001,9 +1150,9 @@ class ServicioController extends Controller
             $ficha = null;
             if ($destino || in_array($accion, ['liberada', 'colaboracion', 'cubiertos'], true)) {
                 $orden->load([
-                    'mesa:id,numero', 'cliente', 'detalles.producto:id,nombre,categoria_id', 'detalles.producto.categoria:id,nombre,parent_id', 'detalles.producto.categoria.parent:id,nombre',
-                    'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,color_fondo,estacion_id',
-                    'detalles.estadosEstacion', 'detalles.historialCambios.user:id,name',
+                    'mesa:id,numero', 'cliente', 'detalles.producto:id,nombre,categoria_id,imagen', 'detalles.producto.categoria:id,nombre,parent_id', 'detalles.producto.categoria.parent:id,nombre',
+                    'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,nombre,color_fondo,estacion_id',
+                    'detalles.combinacion.opciones.modificador', 'detalles.estadosEstacion', 'detalles.historialCambios.user:id,name',
                     'mesero:id,name',
                     'asignacionesServicio.mesero:id,name',
                     'pagos:id,id_orden,monto_pagado', 'deliveryCambioPreparadoPor:id,name',
@@ -1026,3 +1175,4 @@ class ServicioController extends Controller
         catch (\Throwable $e) { Log::warning('No se pudo notificar el cambio de servicio.', ['orden_id' => $orden->id, 'error' => $e->getMessage()]); }
     }
 }
+

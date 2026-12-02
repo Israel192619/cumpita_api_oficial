@@ -39,7 +39,9 @@ class GrillWebPushService
                 number_format($product['price'], 2, ',', '.')
             ))->implode("\n");
             $this->send('PARRILLA', $order->id, 'orden-parrilla-'.$order->id, [
-                'title' => 'Nuevo pedido para Parrilla',
+                'title' => $order->tipo_flujo === 'preorden'
+                    ? 'Preorden activada en Parrilla'
+                    : 'Nuevo pedido para Parrilla',
                 'body' => $body,
                 'url' => '/cocina/parrilla?alerta='.$order->id,
                 'matchPath' => '/cocina/parrilla',

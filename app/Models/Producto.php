@@ -23,9 +23,12 @@ class Producto extends Model
         'stock_pendiente_preparar',
     ];
     protected $appends = ['imagen_url', 'modificadores_estructurados'];
+    protected $hidden = ['metodo_costo', 'costo_unitario', 'receta_costos'];
 
     protected $casts = [
         'precio'       => 'decimal:2',
+        'costo_unitario' => 'decimal:4',
+        'receta_costos' => 'array',
         'activo'       => 'boolean',
         'maneja_stock' => 'boolean',
         'stock'        => 'integer',

@@ -1,0 +1,352 @@
+<?php
+namespace Tests\Feature;
+use Tests\TestCase;
+
+use Illuminate\Support\Facades\{Cache,Event,Queue,DB};
+use App\Models\{Orden,OrdenDetalle,Producto,Categoria,Role,User,HistorialCambioOrden};
+use App\Models\{EstacionTrabajo, OrdenServicioAsignacion};
+use App\Services\ServicioLogrosService;
+use Tymon\JWTAuth\Facades\JWTAuth;
+
+class ServicioLogrosTest extends TestCase
+{
+
+ private User $a; private User $b;
+ protected function setUp(): void {
+  parent::setUp();
+  // Necesita commits reales; cada caso usa únicamente SQLite en memoria.
+  $this->assertSame('sqlite',DB::connection()->getDriverName());
+  $this->assertSame(':memory:',DB::connection()->getDatabaseName());
+  $this->artisan('migrate:fresh',['--force'=>true]);
+  Event::fake();Queue::fake();Cache::flush();DB::table('configuraciones')->insert(['clave'=>'servicio.modo_logros','valor'=>true]);$this->travelTo(now()->setDate(2026,11,18)->setTime(12,0));
+  $r=Role::create(['nombre'=>'Mesero']);$this->a=User::factory()->create(['role_id'=>$r->id]);$this->b=User::factory()->create(['role_id'=>$r->id]);
+ }
+ private function order(array $extra=[]): Orden {
+  return Orden::create(array_merge(['user_id'=>$this->a->id,'mesero_id'=>$this->a->id,'numero_orden'=>Orden::count()+1,'tipo_orden'=>'dine-in','tipo_flujo'=>'normal','estado'=>'entregado','estado_pago'=>'pendiente','subtotal'=>50,'total'=>50],$extra));
+ }
+ private function close(Orden $o,User $u,string $destino='mesa',?string $fecha=null,string $origen='servicio_ficha'): HistorialCambioOrden {
+  $h=HistorialCambioOrden::create(['orden_id'=>$o->id,'user_id'=>$u->id,'tipo_cambio'=>'estado_cambiado','datos_nuevo'=>['origen'=>$origen,'accion'=>'entregar','destino_entrega'=>$destino]]);
+  if($fecha)$h->forceFill(['created_at'=>$fecha])->save();return $h;
+ }
+ private function total(User $u, string $fecha='2026-11-18'): int { return app(ServicioLogrosService::class)->resumen($u->id,$fecha)['fichas_cerradas']; }
+ public function test_no_duplica_cierres_y_los_destinos_mixtos_cuentan_separados():void {
+  $o=$this->order();$this->close($o,$this->a);$this->close($o,$this->a);$this->close($o,$this->b);
+  $this->close($o,$this->b,'llevar');$this->assertSame(1,$this->total($this->a));$this->assertSame(1,$this->total($this->b));
+ }
+ public function test_excluye_canceladas_y_los_checks_de_productos():void {
+  $o=$this->order();$this->close($o,$this->a,'mesa',null,'colaboracion_servicio');
+  $this->close($this->order(['estado'=>'cancelado']),$this->a);$this->assertSame(0,$this->total($this->a));
+ }
+ public function test_separa_dias_y_usuario_y_cuenta_entregas_de_pedidos_antiguos():void {
+  $o=$this->order();$o->forceFill(['created_at'=>'2026-11-01 10:00:00'])->save();$this->close($o,$this->a);
+  $yesterday=$this->order();$this->close($yesterday,$this->a,'mesa','2026-11-17 23:59:59');$this->close($yesterday,$this->a);
+  $this->close($this->order(),$this->b);$this->assertSame(1,$this->total($this->a));$this->assertSame(1,$this->total($this->a,'2026-11-17'));$this->assertSame(1,$this->total($this->b));
+ }
+ public function test_cuenta_a_la_persona_que_cerro_y_no_al_responsable_actual():void {
+  $o=$this->order();$this->close($o,$this->b);$this->assertSame(0,$this->total($this->a));$this->assertSame(1,$this->total($this->b));
+ }
+ public function test_reutiliza_cache_y_no_consulta_por_cada_actualizacion_del_tablero():void {
+  $this->close($this->order(),$this->a);$this->assertSame(1,$this->total($this->a));
+  DB::enableQueryLog();DB::flushQueryLog();for($i=0;$i<10;$i++)$this->assertSame(1,$this->total($this->a));$this->assertCount(0,DB::getQueryLog());DB::disableQueryLog();
+  $this->close($this->order(),$this->a);$this->assertSame(1,$this->total($this->a));app(ServicioLogrosService::class)->invalidar($this->a->id);$this->assertSame(2,$this->total($this->a));
+ }
+ public function test_entrega_real_refresca_progreso_sin_tocar_stock_ni_pagos():void {
+  $o=$this->order(['estado'=>'pendiente']);$p=Producto::create(['nombre'=>'Pescado','categoria_id'=>Categoria::create(['nombre'=>'Pescados'])->id,'precio'=>50,'maneja_stock'=>true,'stock'=>10]);
+  OrdenDetalle::create(['orden_id'=>$o->id,'producto_id'=>$p->id,'cantidad'=>1,'precio_unitario'=>50,'destino_entrega'=>'mesa','estado_cocina'=>'pendiente']);
+  $this->assertSame(0,$this->total($this->a));
+  $this->withToken(JWTAuth::fromUser($this->a))->postJson('/api/servicio/fichas/'.$o->id.'/entregar-completa',['destino_entrega'=>'mesa'])->assertOk();
+  $this->assertSame(1,$this->total($this->a));$this->assertEquals(10,$p->fresh()->stock);$this->assertEquals(50,$o->fresh()->total);$this->assertDatabaseCount('pagos_ordenes',0);
+  $this->getJson('/api/servicio/fichas')->assertOk()->assertJsonPath('logros.fichas_cerradas',1)->assertJsonPath('logros.metas.4.cantidad',25);
+ }
+
+ public function test_ambas_rutas_entregan_el_destino_solicitado_en_un_pedido_mixto(): void
+ {
+  $estacion = EstacionTrabajo::firstOrCreate(['codigo' => 'COCINA'], ['nombre' => 'Cocina', 'activa' => true, 'orden' => 1]);
+  $producto = Producto::create([
+   'nombre' => 'Sopa', 'categoria_id' => Categoria::create(['nombre' => 'Extras'])->id,
+   'estacion_id' => $estacion->id, 'precio' => 25, 'maneja_stock' => true, 'stock' => 10,
+  ]);
+  $this->withToken(JWTAuth::fromUser($this->a));
+
+  foreach (['entregar', 'entregar-completa'] as $ruta) {
+   $orden = $this->order(['estado' => 'preparando', 'tipo_orden' => 'delivery']);
+   foreach (['delivery', 'llevar'] as $destino) {
+    OrdenServicioAsignacion::create(['orden_id' => $orden->id, 'destino_entrega' => $destino, 'mesero_id' => $this->a->id, 'tomada_en' => now()]);
+    $detalle = OrdenDetalle::create([
+     'orden_id' => $orden->id, 'producto_id' => $producto->id, 'estacion_id' => $estacion->id,
+     'cantidad' => 1, 'precio_unitario' => 25, 'destino_entrega' => $destino, 'estado_cocina' => 'servido',
+    ]);
+    $detalle->estadosEstacion()->create(['estacion_id' => $estacion->id, 'estado' => 'servido']);
+   }
+   $base = '/api/servicio/fichas/'.$orden->id.'/';
+   $this->postJson($base.$ruta)->assertUnprocessable();
+   $this->postJson($base.'entregar', ['destino_entrega' => 'delivery'])->assertOk()->assertJsonPath('destino_entrega', 'delivery');
+   $this->assertSame('preparando', $orden->fresh()->estado);
+   $this->postJson($base.$ruta, ['destino_entrega' => 'llevar'])->assertOk()->assertJsonPath('destino_entrega', 'llevar');
+   $this->assertSame('entregado', $orden->fresh()->estado);
+   $cierres = $orden->historialCambios()->where('datos_nuevo->origen', 'servicio_ficha')->orderBy('id')->get();
+   $this->assertSame(['delivery', 'llevar'], $cierres->map(fn ($cierre) => $cierre->datos_nuevo['destino_entrega'])->all());
+  }
+
+  $this->assertSame(4, $this->total($this->a));
+  $this->assertSame(10, $producto->fresh()->stock);
+ }
+ public function test_ayuda_suma_al_entregar_y_la_revision_positiva_no_duplica(): void
+ {
+  $orden=$this->order(['estado'=>'preparando']);
+  $producto=Producto::create(['nombre'=>'Agua','categoria_id'=>Categoria::create(['nombre'=>'Bebidas'])->id,'precio'=>5]);
+  $detalle=OrdenDetalle::create(['orden_id'=>$orden->id,'producto_id'=>$producto->id,'cantidad'=>1,'precio_unitario'=>5,'destino_entrega'=>'mesa','estado_cocina'=>'servido']);
+  $colaboracion=app(\App\Services\ServicioColaboracionService::class);
+  $colaboracion->registrar($detalle,$this->b->id,'llevar');
+  $url='/api/servicio/fichas/'.$orden->id.'/ayuda';
+  $payload=['destino_entrega'=>'mesa','ayudante_id'=>$this->b->id,'confirmada'=>true];
+  $this->withToken(JWTAuth::fromUser($this->a))->postJson($url,$payload)->assertForbidden();
+  $colaboracion->registrar($detalle,$this->b->id,'entregar');
+  $orden->load(['detalles.producto','detalles.historialCambios.user','historialCambios']);
+  $this->assertCount(1,app(\App\Services\ServicioAyudasService::class)->notificaciones($this->a->id));
+  $this->assertEquals(0.5,app(ServicioLogrosService::class)->resumen($this->b->id,now()->toDateString())['puntos']);
+  $this->withToken(JWTAuth::fromUser($this->b))->postJson($url,$payload)->assertUnprocessable();
+  $this->withToken(JWTAuth::fromUser($this->a))->postJson($url,$payload)->assertOk();
+  $this->postJson($url,$payload)->assertOk();
+  $resumen=app(ServicioLogrosService::class)->resumen($this->b->id,now()->toDateString());
+  $this->assertSame(1,$resumen['fichas_ayudadas']);
+  $this->assertSame(0,$resumen['fichas_cerradas']);
+  $this->assertEquals(0.5,$resumen['puntos']);
+  $this->assertSame(1,HistorialCambioOrden::where('datos_nuevo->origen','servicio_ayuda')->count());
+  $this->assertEquals(5,$detalle->fresh()->precio_unitario);
+  $this->assertSame('servido',$detalle->fresh()->estado_cocina);
+  $this->assertSame('preparando',$orden->fresh()->estado);
+  $this->assertDatabaseCount('pagos_ordenes',0);
+ }
+
+ public function test_ayuda_rechazada_o_reabierta_no_suma_y_no_acepta_autoconfirmacion(): void
+ {
+  $orden=$this->order(['estado'=>'preparando']);
+  $producto=Producto::create(['nombre'=>'Agua','categoria_id'=>Categoria::create(['nombre'=>'Bebidas'])->id,'precio'=>5]);
+  $detalle=OrdenDetalle::create(['orden_id'=>$orden->id,'producto_id'=>$producto->id,'cantidad'=>1,'precio_unitario'=>5,'destino_entrega'=>'mesa','estado_cocina'=>'servido']);
+  $colaboracion=app(\App\Services\ServicioColaboracionService::class);
+  $colaboracion->registrar($detalle,$this->b->id,'entregar');
+  $url='/api/servicio/fichas/'.$orden->id.'/ayuda';
+  $this->withToken(JWTAuth::fromUser($this->a));
+  $payload=['destino_entrega'=>'mesa','ayudante_id'=>$this->b->id,'confirmada'=>true];
+  $this->postJson($url,array_merge($payload,['ayudante_id'=>$this->a->id]))->assertUnprocessable();
+  $colaboracion->registrar($detalle,$this->b->id,'reabrir');
+  $this->postJson($url,$payload)->assertUnprocessable();
+  $colaboracion->registrar($detalle,$this->b->id,'entregar');
+  $this->postJson($url,array_merge($payload,['confirmada'=>false]))->assertOk();
+  $this->postJson($url,$payload)->assertConflict();
+  $this->assertEquals(0,app(ServicioLogrosService::class)->resumen($this->b->id,now()->toDateString())['puntos']);
+ }
+
+ public function test_cierre_y_ayuda_en_la_misma_ficha_no_acumulan_doble_premio(): void
+ {
+  $orden=$this->order();
+  $this->close($orden,$this->b);
+  HistorialCambioOrden::create(['orden_id'=>$orden->id,'user_id'=>$this->a->id,'tipo_cambio'=>'estado_cambiado','datos_nuevo'=>['origen'=>'servicio_ayuda','accion'=>'confirmar','destino_entrega'=>'mesa','ayudante_id'=>$this->b->id]]);
+  $resumen=app(ServicioLogrosService::class)->resumen($this->b->id,now()->toDateString());
+  $this->assertSame(1,$resumen['fichas_cerradas']);
+  $this->assertSame(0,$resumen['fichas_ayudadas']);
+  $this->assertEquals(1,$resumen['puntos']);
+ }
+
+ public function test_varios_productos_suman_una_ayuda_y_separa_destinos_y_dias(): void
+ {
+  $orden=$this->order(['estado'=>'preparando']);
+  $producto=Producto::create(['nombre'=>'Agua','categoria_id'=>Categoria::create(['nombre'=>'Bebidas'])->id,'precio'=>5]);
+  $colaboracion=app(\App\Services\ServicioColaboracionService::class);
+  foreach (['mesa','mesa','llevar'] as $destino) {
+   $detalle=OrdenDetalle::create(['orden_id'=>$orden->id,'producto_id'=>$producto->id,'cantidad'=>1,'precio_unitario'=>5,'destino_entrega'=>$destino,'estado_cocina'=>'servido']);
+   OrdenServicioAsignacion::firstOrCreate(['orden_id'=>$orden->id,'destino_entrega'=>$destino],['mesero_id'=>$this->a->id,'tomada_en'=>now()]);
+   $colaboracion->registrar($detalle,$this->b->id,'entregar');
+  }
+  $orden->load(['detalles.producto','detalles.historialCambios.user','historialCambios']);
+  $service=app(\App\Services\ServicioAyudasService::class);
+  $pendientes=collect($service->notificaciones($this->a->id))->where('destino_entrega','mesa')->values()->all();
+  $this->assertCount(1,$pendientes);
+  $this->assertCount(1,$pendientes[0]['productos']);
+  $this->assertCount(1,collect($service->notificaciones($this->a->id))->where('destino_entrega','llevar'));
+  $this->assertEquals(1,app(ServicioLogrosService::class)->resumen($this->b->id,now()->toDateString())['puntos']);
+  $this->withToken(JWTAuth::fromUser($this->a))->getJson('/api/servicio/fichas')
+   ->assertOk()->assertJsonCount(2,'ayudas_pendientes');
+  foreach (['mesa','llevar'] as $destino) {
+   $this->postJson('/api/servicio/fichas/'.$orden->id.'/ayuda',['destino_entrega'=>$destino,'ayudante_id'=>$this->b->id,'confirmada'=>true])->assertOk();
+  }
+  $this->getJson('/api/servicio/fichas')->assertOk()->assertJsonCount(0,'ayudas_pendientes');
+  $resumen=app(ServicioLogrosService::class)->resumen($this->b->id,now()->toDateString());
+  $this->assertSame(2,$resumen['fichas_ayudadas']);
+  $this->assertEquals(1,$resumen['puntos']);
+  $this->assertSame(0,app(ServicioLogrosService::class)->resumen($this->b->id,now()->subDay()->toDateString())['fichas_ayudadas']);
+  $orden->update(['estado'=>'cancelado']);
+  app(ServicioLogrosService::class)->invalidar($this->b->id);
+  $this->assertSame(0,app(ServicioLogrosService::class)->resumen($this->b->id,now()->toDateString())['fichas_ayudadas']);
+ }
+
+ public function test_revision_otro_dia_oculta_aviso_y_retira_solo_medio_punto_del_dia_original(): void
+ {
+  $orden=$this->order(['estado'=>'preparando']);
+  $producto=Producto::create(['nombre'=>'Agua','categoria_id'=>Categoria::create(['nombre'=>'Bebidas'])->id,'precio'=>5]);
+  $detalle=OrdenDetalle::create(['orden_id'=>$orden->id,'producto_id'=>$producto->id,'cantidad'=>1,'precio_unitario'=>5,'destino_entrega'=>'mesa','estado_cocina'=>'servido']);
+  app(\App\Services\ServicioColaboracionService::class)->registrar($detalle,$this->b->id,'entregar');
+  $original=now()->toDateString();
+  $logros=app(ServicioLogrosService::class);
+  $this->assertEquals(0.5,$logros->resumen($this->b->id,$original)['puntos']);
+  $this->travel(1)->days();
+  $this->withToken(JWTAuth::fromUser($this->a))->getJson('/api/servicio/fichas')
+   ->assertOk()->assertJsonCount(0,'ayudas_pendientes');
+  $url='/api/servicio/fichas/'.$orden->id.'/ayuda';
+  $payload=['destino_entrega'=>'mesa','ayudante_id'=>$this->b->id,'confirmada'=>false];
+  $this->postJson($url,$payload)->assertOk();
+  $this->postJson($url,$payload)->assertOk();
+  $this->assertEquals(0,$logros->resumen($this->b->id,$original)['puntos']);
+  $this->assertEquals(0,$logros->resumen($this->b->id,now()->toDateString())['puntos']);
+  $this->getJson('/api/servicio/fichas')->assertOk()->assertJsonCount(0,'ayudas_pendientes');
+ }
+
+ public function test_aceptar_otro_dia_solo_limpia_aviso_y_no_cambia_los_puntos(): void
+ {
+  $orden=$this->order(['estado'=>'preparando']);
+  $producto=Producto::create(['nombre'=>'Agua','categoria_id'=>Categoria::create(['nombre'=>'Bebidas'])->id,'precio'=>5]);
+  $detalle=OrdenDetalle::create(['orden_id'=>$orden->id,'producto_id'=>$producto->id,'cantidad'=>1,'precio_unitario'=>5,'estado_cocina'=>'servido']);
+  app(\App\Services\ServicioColaboracionService::class)->registrar($detalle,$this->b->id,'entregar');
+  $original=now()->toDateString();
+  $this->assertEquals(0.5,app(ServicioLogrosService::class)->resumen($this->b->id,$original)['puntos']);
+  $this->travel(1)->days();
+  $url='/api/servicio/fichas/'.$orden->id.'/ayuda';
+  $payload=['destino_entrega'=>'mesa','ayudante_id'=>$this->b->id,'confirmada'=>true];
+  $this->withToken(JWTAuth::fromUser($this->a))->postJson($url,$payload)->assertOk();
+  $this->postJson($url,$payload)->assertOk();
+  $this->assertEquals(0.5,app(ServicioLogrosService::class)->resumen($this->b->id,$original)['puntos']);
+  $this->assertEquals(0,app(ServicioLogrosService::class)->resumen($this->b->id,now()->toDateString())['puntos']);
+  $this->assertCount(0,app(\App\Services\ServicioAyudasService::class)->notificaciones($this->a->id));
+ }
+
+ public function test_recupera_una_ayuda_anterior_sin_duplicar_y_conserva_su_fecha(): void
+ {
+  $orden=$this->order(['estado'=>'preparando']);
+  $producto=Producto::create(['nombre'=>'Agua','categoria_id'=>Categoria::create(['nombre'=>'Bebidas'])->id,'precio'=>5]);
+  $detalle=OrdenDetalle::create(['orden_id'=>$orden->id,'producto_id'=>$producto->id,'cantidad'=>1,'precio_unitario'=>5,'destino_entrega'=>'mesa','estado_cocina'=>'servido']);
+  HistorialCambioOrden::create(['orden_id'=>$orden->id,'orden_detalle_id'=>$detalle->id,'producto_id'=>$producto->id,'user_id'=>$this->b->id,'tipo_cambio'=>'estado_cambiado','datos_nuevo'=>['origen'=>'colaboracion_servicio','accion'=>'entregar','responsable_id'=>$this->a->id]]);
+  $original=now()->toDateString();
+  $this->travel(1)->days();
+  $this->withToken(JWTAuth::fromUser($this->a))->getJson('/api/servicio/fichas?fecha='.$original)
+   ->assertOk()->assertJsonCount(0,'ayudas_pendientes');
+  $this->getJson('/api/servicio/fichas?fecha='.$original)->assertOk()->assertJsonCount(0,'ayudas_pendientes');
+  $this->assertSame(1,HistorialCambioOrden::where('datos_nuevo->origen','servicio_ayuda_automatica')->count());
+  $this->assertEquals(0.5,app(ServicioLogrosService::class)->resumen($this->b->id,$original)['puntos']);
+  $tercero=User::factory()->create(['role_id'=>$this->a->role_id]);
+  $this->withToken(JWTAuth::fromUser($tercero))->postJson('/api/servicio/fichas/'.$orden->id.'/ayuda',['destino_entrega'=>'mesa','ayudante_id'=>$this->b->id,'confirmada'=>false])->assertForbidden();
+ }
+
+ public function test_checks_de_ayuda_validan_estado_y_suman_sin_cerrar_ficha_del_companero(): void
+ {
+  $estacion=EstacionTrabajo::firstOrCreate(['codigo'=>'COCINA'],['nombre'=>'Cocina','activa'=>true,'orden'=>1]);
+  $producto=Producto::create(['nombre'=>'Pescado','categoria_id'=>Categoria::create(['nombre'=>'Pescados'])->id,'estacion_id'=>$estacion->id,'precio'=>50,'maneja_stock'=>true,'stock'=>10]);
+  $orden=$this->order(['estado'=>'preparando']);
+  $detalle=OrdenDetalle::create(['orden_id'=>$orden->id,'producto_id'=>$producto->id,'estacion_id'=>$estacion->id,'cantidad'=>1,'precio_unitario'=>50,'destino_entrega'=>'mesa','estado_cocina'=>'pendiente']);
+  $detalle->estadosEstacion()->create(['estacion_id'=>$estacion->id,'estado'=>'pendiente']);
+  $url='/api/servicio/detalles/'.$detalle->id.'/confirmar';
+
+  $this->withToken(JWTAuth::fromUser($this->a))->patchJson($url,['como_ayuda'=>true])->assertConflict();
+
+  app(\App\Services\ServicioColaboracionService::class)->registrar($detalle,$this->a->id,'llevar');
+  $this->withToken(JWTAuth::fromUser($this->b))->patchJson($url,['como_ayuda'=>true])->assertConflict();
+  app(\App\Services\ServicioColaboracionService::class)->registrar($detalle,$this->a->id,'cancelar');
+  $this->patchJson($url,['como_ayuda'=>true])->assertOk();
+  $this->patchJson($url,['como_ayuda'=>true])->assertOk();
+  $resumen=app(ServicioLogrosService::class)->resumen($this->b->id,now()->toDateString());
+  $this->assertEquals(0.5,$resumen['puntos']);
+  $this->assertSame(1,$resumen['fichas_ayudadas']);
+  $this->assertSame(0,$resumen['fichas_cerradas']);
+  $this->assertSame($this->a->id,$orden->fresh()->mesero_id);
+  $this->assertSame('preparando',$orden->fresh()->estado);
+  $this->assertEquals(10,$producto->fresh()->stock);
+  $this->assertDatabaseCount('pagos_ordenes',0);
+ }
+
+ public function test_historial_desde_inicio_solo_revela_metas_alcanzadas_y_conserva_conteos(): void
+ {
+  foreach (['2026-11-17'=>5,'2026-11-18'=>6] as $fecha=>$cantidad) {
+   for ($i=0;$i<$cantidad;$i++) $this->close($this->order(),$this->a,'mesa',$fecha.' 12:00:00');
+  }
+  $this->travelTo(now()->setDate(2026,11,20)->setTime(12,0));
+  $service=app(ServicioLogrosService::class);
+  $antes=$service->resumen($this->a->id,'2026-11-17');
+  $this->assertSame(5,$antes['fichas_cerradas']);$this->assertSame([],$antes['metas']);
+  $historial=$service->resumen($this->a->id,'2026-11-18');
+  $this->assertSame(6,$historial['fichas_cerradas']);$this->assertTrue($historial['es_historial']);
+  $this->assertSame('2026-11-18',$historial['habilitado_desde']);
+  $this->assertSame([5],array_column($historial['metas'],'cantidad'));
+  $this->assertSame(range(5,60,5),array_column($service->resumen($this->a->id,'2026-11-20')['metas'],'cantidad'));
+  $this->assertSame([],$service->resumen($this->a->id,'2026-11-21')['metas']);
+  $this->withToken(JWTAuth::fromUser($this->a))->getJson('/api/servicio/fichas?fecha=2026-11-18')
+   ->assertOk()->assertJsonCount(1,'logros.metas')->assertJsonPath('logros.metas.0.nombre','Brújula de Jack Sparrow');
+ }
+
+ public function test_notificaciones_solo_hoy_incluso_al_filtrar_un_dia_pasado(): void
+ {
+  $producto=Producto::create(['nombre'=>'Agua','categoria_id'=>Categoria::create(['nombre'=>'Bebidas'])->id,'precio'=>5]);
+  foreach (['2026-11-17 23:59:59','2026-11-18 00:00:00','2026-11-18 23:59:59','2026-11-19 00:00:00'] as $fecha) {
+   $orden=$this->order(['estado'=>'preparando']);
+   $detalle=OrdenDetalle::create(['orden_id'=>$orden->id,'producto_id'=>$producto->id,'cantidad'=>1,'precio_unitario'=>5,'destino_entrega'=>'mesa','estado_cocina'=>'servido']);
+   app(\App\Services\ServicioColaboracionService::class)->registrar($detalle,$this->b->id,'entregar');
+   HistorialCambioOrden::where('orden_id',$orden->id)->where('datos_nuevo->origen','servicio_ayuda_automatica')->update(['created_at'=>$fecha]);
+  }
+  $avisos=app(\App\Services\ServicioAyudasService::class)->notificaciones($this->a->id);
+  $this->assertCount(2,$avisos);$this->assertSame(['2026-11-18'],array_values(array_unique(array_column($avisos,'fecha'))));
+  $this->withToken(JWTAuth::fromUser($this->a))->getJson('/api/servicio/fichas?fecha=2026-11-17')
+   ->assertOk()->assertJsonCount(2,'ayudas_pendientes')->assertJsonPath('ayudas_pendientes.0.fecha','2026-11-18');
+ }
+
+ public function test_no_reconstruye_ayuda_propia_tras_reasignacion_y_excluye_credito_falso(): void {
+  $o=$this->order(['estado'=>'preparando','mesero_id'=>$this->b->id]);
+  $p=Producto::create(['nombre'=>'Limonada','categoria_id'=>Categoria::create(['nombre'=>'Bebidas'])->id,'precio'=>5]);
+  $d=OrdenDetalle::create(['orden_id'=>$o->id,'producto_id'=>$p->id,'cantidad'=>1,'precio_unitario'=>5,'estado_cocina'=>'servido','destino_entrega'=>'mesa']);
+  HistorialCambioOrden::create(['orden_id'=>$o->id,'user_id'=>$this->b->id,'tipo_cambio'=>'estado_cambiado','datos_nuevo'=>['accion'=>'asignacion_automatica','mesero_id'=>$this->b->id,'destino_entrega'=>'mesa']]);
+  app(\App\Services\ServicioColaboracionService::class)->registrar($d,$this->b->id,'entregar');
+  $this->travel(1)->minutes();
+  $o->update(['mesero_id'=>$this->a->id]);
+  HistorialCambioOrden::create(['orden_id'=>$o->id,'user_id'=>$this->a->id,'tipo_cambio'=>'estado_cambiado','datos_nuevo'=>['accion'=>'asignacion_automatica','mesero_id'=>$this->a->id,'destino_entrega'=>'mesa']]);
+  $o->load(['detalles.historialCambios','historialCambios','asignacionesServicio']);
+  $s=app(\App\Services\ServicioAyudasService::class);$s->recuperarAnteriores($o);
+  $this->assertSame(0,HistorialCambioOrden::where('datos_nuevo->origen','servicio_ayuda_automatica')->count());
+  $entrega=$d->historialCambios()->where('datos_nuevo->accion','entregar')->first();
+  $falsa=HistorialCambioOrden::create(['orden_id'=>$o->id,'user_id'=>$this->b->id,'tipo_cambio'=>'estado_cambiado','datos_nuevo'=>['origen'=>'servicio_ayuda_automatica','responsable_id'=>$this->a->id,'destino_entrega'=>'mesa','productos'=>['Limonada']]]);
+  $falsa->forceFill(['created_at'=>$entrega->created_at])->save();
+  $this->assertCount(0,$s->notificaciones($this->a->id));
+  $this->assertSame(0,$s->creditos()->count());
+ }
+ public function test_preparado_en_parrilla_no_equivale_a_entregado_por_mesero(): void {
+  $o=$this->order(['estado'=>'listo']);
+  $p=Producto::create(['nombre'=>'Pescado','categoria_id'=>Categoria::create(['nombre'=>'Pescados'])->id,'precio'=>50]);
+  $d=OrdenDetalle::create(['orden_id'=>$o->id,'producto_id'=>$p->id,'cantidad'=>1,'precio_unitario'=>50,'estado_cocina'=>'servido']);
+  $s=app(\App\Services\ServicioColaboracionService::class);
+  $this->assertFalse($s->estado($d)['servido']);
+  $s->registrar($d,$this->b->id,'entregar');
+  $this->assertTrue($s->estado($d)['servido']);
+ }
+ public function test_check_ayuda_sincroniza_cocina_y_parrilla_y_desmarcar_restaura_ambas(): void {
+  $c=EstacionTrabajo::create(['codigo'=>'COCINA','nombre'=>'Cocina','activa'=>true]);$p=EstacionTrabajo::create(['codigo'=>'PARRILLA','nombre'=>'Parrilla','activa'=>true]);
+  $producto=Producto::create(['nombre'=>'Pescado','categoria_id'=>Categoria::create(['nombre'=>'Pescados'])->id,'estacion_id'=>$p->id,'precio'=>50,'activo'=>true,'maneja_stock'=>false]);
+  $m=\App\Models\Modificador::create(['nombre'=>'Guarnición','tipo'=>'unico','activo'=>true,'requerido'=>false,'estacion_id'=>$c->id]);
+  $op=\App\Models\ModificadorOpcion::create(['modificador_id'=>$m->id,'nombre'=>'Arroz','precio_extra'=>0,'activo'=>true,'maneja_stock'=>false]);$producto->opciones()->attach($op->id);
+  $o=$this->order(['estado'=>'preparando']);$d=OrdenDetalle::create(['orden_id'=>$o->id,'producto_id'=>$producto->id,'estacion_id'=>$p->id,'cantidad'=>1,'precio_unitario'=>50,'estado_cocina'=>'pendiente','destino_entrega'=>'mesa']);
+  $d->opciones()->create(['modificador_opcion_id'=>$op->id,'precio_extra'=>0]);
+  foreach([$c,$p] as $e)$d->estadosEstacion()->create(['estacion_id'=>$e->id,'estado'=>'pendiente']);
+  $this->withToken(JWTAuth::fromUser($this->b))->patchJson('/api/servicio/detalles/'.$d->id.'/confirmar',['como_ayuda'=>true])->assertOk();
+  $this->assertCount(2,$d->estadosEstacion()->get());$this->assertSame(2,$d->estadosEstacion()->where('estado','servido')->count());
+  $this->assertSame('servido',$d->fresh()->estado_cocina);$this->assertNotSame('entregado',$o->fresh()->estado);
+  $this->patchJson('/api/servicio/detalles/'.$d->id.'/desconfirmar')->assertOk();
+  $this->assertSame(2,$d->estadosEstacion()->where('estado','pendiente')->count());$this->assertSame('pendiente',$d->fresh()->estado_cocina);
+ }
+
+ public function test_rotacion_conserva_historial_y_nuevas_metas_desde_el_26(): void {
+  $this->travelTo(now()->setDate(2026,11,26)->setTime(12,0));
+  foreach(['2026-11-25','2026-11-26'] as $fecha)for($i=0;$i<5;$i++)$this->close($this->order(),$this->a,'mesa',$fecha.' 12:00:00');
+  $service=app(ServicioLogrosService::class);$old=$service->resumen($this->a->id,'2026-11-25');$current=$service->resumen($this->a->id,'2026-11-26');
+  $this->assertSame(5,$old['fichas_cerradas']);$this->assertSame(5,$current['fichas_cerradas']);
+  $this->assertCount(1,$old['metas']);$this->assertSame('Brújula de Jack Sparrow',$old['metas'][0]['nombre']);
+  $this->assertSame('Guantelete del Infinito',$current['metas'][0]['nombre']);$this->assertSame('TemPad de Aquel que Permanece',$current['metas'][1]['nombre']);
+  $this->assertSame(range(5,45,5),array_column($current['metas'],'cantidad'));$this->assertSame('Estación Espacial Internacional',$current['metas'][7]['nombre']);$this->assertSame('Voyager 1',$current['metas'][8]['nombre']);
+  $this->travelTo(now()->addDay());$history=$service->resumen($this->a->id,'2026-11-26');$this->assertCount(1,$history['metas']);$this->assertSame('Guantelete del Infinito',$history['metas'][0]['nombre']);
+ }
+}

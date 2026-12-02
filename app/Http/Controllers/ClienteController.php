@@ -3,8 +3,11 @@
 namespace App\Http\Controllers;
 
 use App\Models\Cliente;
+use App\Models\ClienteProductoDescuento;
+use App\Models\Producto;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\DB;
 
 class ClienteController extends Controller
 {
@@ -55,7 +58,12 @@ class ClienteController extends Controller
             'latitud' => 'nullable|numeric|between:-90,90',
             'longitud' => 'nullable|numeric|between:-180,180',
             'foto_local' => 'nullable|image|max:5120',
+            'descuentos' => 'nullable|array',
+            'descuentos.*.producto_id' => 'required|integer|distinct|exists:productos,id',
+            'descuentos.*.tipo' => 'required|in:porcentaje,monto',
+            'descuentos.*.valor' => 'required|numeric|min:0.01',
         ]);
+        $this->validarDescuentos($validatedData['descuentos'] ?? []);
 
         $validatedData['nombre'] = trim($validatedData['nombre']);
         $clienteExistente = Cliente::whereRaw('LOWER(TRIM(nombre)) = ?', [mb_strtolower($validatedData['nombre'])])->first();
@@ -74,9 +82,10 @@ class ClienteController extends Controller
         }
 
         $cliente = Cliente::create($validatedData);
+        $this->sincronizarDescuentos($cliente, $validatedData['descuentos'] ?? []);
 
         return response()->json([
-            'cliente' => $cliente,
+            'cliente' => $cliente->fresh(),
             'message' => 'Cliente creado exitosamente.'
         ], 201);
     }
@@ -107,7 +116,12 @@ class ClienteController extends Controller
             'latitud' => 'nullable|numeric|between:-90,90',
             'longitud' => 'nullable|numeric|between:-180,180',
             'foto_local' => 'nullable|image|max:5120',
+            'descuentos' => 'nullable|array',
+            'descuentos.*.producto_id' => 'required|integer|distinct|exists:productos,id',
+            'descuentos.*.tipo' => 'required|in:porcentaje,monto',
+            'descuentos.*.valor' => 'required|numeric|min:0.01',
         ]);
+        $this->validarDescuentos($validatedData['descuentos'] ?? []);
 
         if ($request->hasFile('foto_local')) {
             if ($cliente->foto_local) Storage::disk('public')->delete($cliente->foto_local);
@@ -115,9 +129,10 @@ class ClienteController extends Controller
         }
 
         $cliente->update($validatedData);
+        if ($request->has('descuentos')) $this->sincronizarDescuentos($cliente, $validatedData['descuentos'] ?? []);
 
         return response()->json([
-            'cliente' => $cliente,
+            'cliente' => $cliente->fresh(),
             'message' => 'Cliente actualizado exitosamente.'
         ], 200);
     }
@@ -134,5 +149,38 @@ class ClienteController extends Controller
         return response()->json([
             'message' => 'Cliente eliminado exitosamente.'
         ], 200);
+    }
+
+    private function sincronizarDescuentos(Cliente $cliente, array $descuentos): void
+    {
+        DB::transaction(function () use ($cliente, $descuentos) {
+            ClienteProductoDescuento::where('cliente_id', $cliente->id)->delete();
+            foreach ($descuentos as $descuento) {
+                if ($descuento['tipo'] === 'porcentaje' && (float) $descuento['valor'] > 100) {
+                    abort(422, 'El descuento porcentual no puede superar el 100%.');
+                }
+                $cliente->descuentos()->create([
+                    'producto_id' => $descuento['producto_id'],
+                    'tipo' => $descuento['tipo'],
+                    'valor' => round((float) $descuento['valor'], 2),
+                    'activo' => true,
+                ]);
+            }
+        });
+    }
+
+    private function validarDescuentos(array $descuentos): void
+    {
+        $precios = Producto::whereIn('id', collect($descuentos)->pluck('producto_id'))
+            ->pluck('precio', 'id');
+        foreach ($descuentos as $descuento) {
+            if ($descuento['tipo'] === 'porcentaje' && (float) $descuento['valor'] > 100) {
+                abort(422, 'El descuento porcentual no puede superar el 100%.');
+            }
+            if ($descuento['tipo'] === 'monto'
+                && (float) $descuento['valor'] > (float) $precios->get($descuento['producto_id'], 0)) {
+                abort(422, 'El descuento fijo no puede superar el precio del producto.');
+            }
+        }
     }
 }

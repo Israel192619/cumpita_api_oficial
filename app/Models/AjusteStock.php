@@ -7,9 +7,11 @@ use Illuminate\Database\Eloquent\Model;
 class AjusteStock extends Model
 {
     protected $table = 'ajustes_stock';
+    protected $hidden = ['operacion_costo_id', 'costo_compra_unitario', 'costo_promedio_resultante'];
 
     protected $fillable = [
-        'producto_id', 'modificador_opcion_id', 'tipo', 'cantidad', 'stock_anterior', 'stock_final', 'motivo', 'usuario_id', 'revertido_por_ajuste_id',
+        'producto_id', 'modificador_opcion_id', 'tipo', 'cantidad', 'stock_anterior', 'stock_final', 'motivo', 'usuario_id', 'revertido_por_ajuste_id', 'campo_stock',
+        'operacion_costo_id', 'costo_compra_unitario', 'costo_promedio_resultante',
     ];
 
     public function producto()

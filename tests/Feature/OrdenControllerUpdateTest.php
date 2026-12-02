@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\Categoria;
 use App\Models\Cliente;
+use App\Models\ClienteProductoDescuento;
 use App\Models\Mesa;
 use App\Models\Orden;
 use App\Models\Producto;
@@ -139,6 +140,10 @@ class OrdenControllerUpdateTest extends TestCase
         ]);
 
         $token = JWTAuth::fromUser($user);
+        ClienteProductoDescuento::create([
+            'cliente_id' => $cliente->id, 'producto_id' => $producto->id,
+            'tipo' => 'monto', 'valor' => 1000, 'activo' => true,
+        ]);
 
         $payload = [
             'expected_version' => $orden->fresh()->version,
@@ -185,7 +190,60 @@ class OrdenControllerUpdateTest extends TestCase
             'producto_id' => $producto->id,
             'cantidad' => 1,
             'nota' => 'Sin hielo',
+            'descuento_unitario' => '1000.00',
         ]);
+    }
+
+    public function test_una_nota_conserva_el_descuento_original_aunque_cambie_la_regla_del_cliente(): void
+    {
+        Event::fake();
+        $role = Role::create(['nombre' => 'Cajero']);
+        $user = User::factory()->create(['role_id' => $role->id]);
+        $cliente = Cliente::create(['nombre' => 'Cliente descuento histórico']);
+        $categoria = Categoria::create(['nombre' => 'Pescados']);
+        $estacion = EstacionTrabajo::create(['nombre' => 'Parrilla', 'codigo' => 'PARRILLA', 'activa' => true, 'orden' => 1]);
+        $producto = Producto::create(['categoria_id' => $categoria->id, 'estacion_id' => $estacion->id,
+            'nombre' => 'Pescado', 'precio' => 60, 'activo' => true, 'maneja_stock' => true, 'stock' => 2]);
+        $regla = ClienteProductoDescuento::create(['cliente_id' => $cliente->id, 'producto_id' => $producto->id,
+            'tipo' => 'monto', 'valor' => 10, 'activo' => true]);
+        $orden = Orden::create(['user_id' => $user->id, 'cliente_id' => $cliente->id, 'numero_orden' => 93,
+            'subtotal' => 180, 'descuento' => 10, 'total' => 170, 'estado' => 'entregado']);
+        $base = ['orden_id' => $orden->id, 'producto_id' => $producto->id, 'estacion_id' => $estacion->id,
+            'cantidad' => 1, 'precio_unitario' => 60, 'estado_cocina' => 'servido'];
+        $conDescuento = OrdenDetalle::create(['cantidad' => 2, 'descuento_tipo' => 'monto', 'descuento_valor' => 5, 'descuento_unitario' => 5] + $base);
+        $sinDescuento = OrdenDetalle::create($base);
+        PagoOrden::create(['id_orden' => $orden->id, 'user_id' => $user->id, 'monto_recibido' => 170,
+            'monto_pagado' => 170, 'cambio_devuelto' => 0, 'metodo_pago' => 'qr', 'tipo_pago' => 'pago', 'fecha_pago' => now()]);
+        $this->withToken(JWTAuth::fromUser($user));
+        $linea = ['producto_id' => $producto->id, 'cantidad' => 1, 'precio_unitario' => 60, 'nota' => 'SIN SAL'];
+        $items = [
+            ['cantidad' => 2, 'orden_detalle_id' => $conDescuento->id, 'descuento_tipo' => 'monto', 'descuento_valor' => 5] + $linea,
+            $linea + ['orden_detalle_id' => $sinDescuento->id, 'descuento_tipo' => null, 'descuento_valor' => null],
+        ];
+        $url = '/api/ordenes/'.$orden->id;
+        $this->putJson($url, ['expected_version' => $orden->fresh()->version, 'items' => $items])->assertOk();
+        $this->assertSame(170.0, (float) $orden->fresh()->total);
+        $this->assertSame(2, $orden->detalles()->count());
+        $this->assertSame('SIN SAL', $sinDescuento->fresh()->nota);
+
+        $regla->update(['activo' => false]);
+        $items[0]['nota'] = 'SIN LIMÓN';
+        $this->putJson($url, ['expected_version' => $orden->fresh()->version, 'items' => $items])->assertOk();
+        $this->assertSame(5.0, (float) $conDescuento->fresh()->descuento_unitario);
+        $this->assertSame('SIN LIMÓN', $conDescuento->fresh()->nota);
+        $this->assertSame(170.0, (float) $orden->fresh()->total);
+        $this->assertSame('completado', $orden->fresh()->estado_pago);
+        $this->assertSame(2, $producto->fresh()->stock);
+
+        $regla->update(['activo' => true]);
+        $items[] = $linea;
+        $items[0]['descuento_valor'] = 8;
+        $this->putJson($url, ['expected_version' => $orden->fresh()->version, 'items' => $items])->assertOk();
+        $this->assertSame(8.0, (float) $conDescuento->fresh()->descuento_unitario);
+        $this->assertSame(0.0, (float) $sinDescuento->fresh()->descuento_unitario);
+        $this->assertSame(10.0, (float) $orden->detalles()->latest('id')->first()->descuento_unitario);
+        $this->assertSame(214.0, (float) $orden->fresh()->total);
+        $this->assertSame(1, $producto->fresh()->stock);
     }
 
     public function test_aumentar_cantidad_crea_solo_unidades_nuevas_pendientes(): void

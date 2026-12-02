@@ -18,7 +18,7 @@ class AgregarAdicionalOrdenRequest extends FormRequest
             'reserva_sesion' => ['nullable', 'uuid'],
             'cantidad' => ['required', 'integer', 'min:1', 'max:20'],
             'nota' => ['nullable', 'string', 'max:255'],
-            'destino_entrega' => ['nullable', 'in:mesa,llevar'],
+            'destino_entrega' => ['nullable', 'in:mesa,llevar,delivery'],
             'modificador_opcion_ids' => ['nullable', 'array'],
             // Los IDs repetidos representan dos unidades de la misma pieza (p. ej. Ala + Ala).
             'modificador_opcion_ids.*' => ['integer', 'exists:modificador_opciones,id'],

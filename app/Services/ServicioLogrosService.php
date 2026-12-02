@@ -1,0 +1,128 @@
+<?php
+namespace App\Services;
+
+use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\{Cache, DB};
+
+class ServicioLogrosService
+{
+    public const HABILITADO_DESDE = '2026-11-18';
+
+    public const ROTACION_DESDE = '2026-11-26';
+
+    public const METAS_ANTERIORES = [
+        ['cantidad' => 5, 'nombre' => 'Brújula de Jack Sparrow', 'material' => 'Brújula de Jack Sparrow'],
+        ['cantidad' => 10, 'nombre' => 'Sable de luz', 'material' => 'Sable de luz'],
+        ['cantidad' => 15, 'nombre' => 'Anillo Único', 'material' => 'Anillo Único'],
+        ['cantidad' => 20, 'nombre' => 'DeLorean', 'material' => 'DeLorean'],
+        ['cantidad' => 25, 'nombre' => 'Stormbreaker', 'material' => 'Stormbreaker'],
+        ['cantidad' => 30, 'nombre' => 'Guantelete del Infinito', 'material' => 'Guantelete del Infinito'],
+        ['cantidad' => 35, 'nombre' => 'TemPad de Aquel que Permanece', 'material' => 'TemPad de Aquel que Permanece'],
+        ['cantidad' => 40, 'nombre' => 'Trono de Yggdrasil (Dios Loki)', 'material' => 'Trono de Yggdrasil (Dios Loki)'],
+        ['cantidad' => 45, 'nombre' => 'Máscara de Doctor Doom', 'material' => 'Máscara de Doctor Doom'],
+        ['cantidad' => 50, 'nombre' => 'Las Pastillas Roja y Azul', 'material' => 'Las Pastillas Roja y Azul'],
+        ['cantidad' => 55, 'nombre' => 'Bombilla de Thomas Edison', 'material' => 'Bombilla de Thomas Edison'],
+        ['cantidad' => 60, 'nombre' => 'Un gran salto · La Luna', 'material' => 'Un gran salto · La Luna'],
+    ];
+
+    public const METAS = [
+        ['cantidad' => 5, 'nombre' => 'Guantelete del Infinito', 'material' => 'Guantelete del Infinito'],
+        ['cantidad' => 10, 'nombre' => 'TemPad de Aquel que Permanece', 'material' => 'TemPad de Aquel que Permanece'],
+        ['cantidad' => 15, 'nombre' => 'Trono de Yggdrasil (Dios Loki)', 'material' => 'Trono de Yggdrasil (Dios Loki)'],
+        ['cantidad' => 20, 'nombre' => 'Máscara de Doctor Doom', 'material' => 'Máscara de Doctor Doom'],
+        ['cantidad' => 25, 'nombre' => 'Las Pastillas Roja y Azul', 'material' => 'Las Pastillas Roja y Azul'],
+        ['cantidad' => 30, 'nombre' => 'Bombilla de Thomas Edison', 'material' => 'Bombilla de Thomas Edison'],
+        ['cantidad' => 35, 'nombre' => 'Un gran salto · La Luna', 'material' => 'Un gran salto · La Luna'],
+        ['cantidad' => 40, 'nombre' => 'Estación Espacial Internacional', 'material' => 'Estación Espacial Internacional'],
+        ['cantidad' => 45, 'nombre' => 'Voyager 1', 'material' => 'Voyager 1'],
+    ];
+
+    public static function metasParaFecha(string $fecha): array
+    {
+        if ($fecha < self::HABILITADO_DESDE) return [];
+        return $fecha < self::ROTACION_DESDE ? self::METAS_ANTERIORES : self::METAS;
+    }
+
+    public function resumen(int $usuarioId, string $fecha): array
+    {
+        $total = Cache::remember($this->clave($usuarioId, $fecha), 30, function () use ($usuarioId, $fecha) {
+            $inicio = CarbonImmutable::parse($fecha, config('app.timezone'))->startOfDay();
+            // user_id ya tiene índice. El histórico se consulta solo al expirar la caché,
+            // nunca una vez por ficha ni con un temporizador nuevo en el navegador.
+            return DB::table('historial_cambios_orden as h')
+                ->join('ordenes as o', 'o.id', '=', 'h.orden_id')
+                ->where('h.user_id', $usuarioId)
+                ->where('h.created_at', '>=', $inicio->toDateTimeString())
+                ->where('h.created_at', '<', $inicio->addDay()->toDateTimeString())
+                ->where('o.estado', '!=', 'cancelado')
+                ->whereNull('h.orden_detalle_id')
+                ->where('h.datos_nuevo->origen', 'servicio_ficha')
+                ->where('h.datos_nuevo->accion', 'entregar')
+                ->whereIn('h.datos_nuevo->destino_entrega', ['mesa', 'llevar', 'delivery'])
+                ->whereNotExists(function ($query) {
+                    $query->selectRaw('1')->from('historial_cambios_orden as previo')
+                        ->whereColumn('previo.orden_id', 'h.orden_id')->whereColumn('previo.id', '<', 'h.id')
+                        ->whereNull('previo.orden_detalle_id')
+                        ->where('previo.datos_nuevo->origen', 'servicio_ficha')
+                        ->where('previo.datos_nuevo->accion', 'entregar')
+                        ->whereColumn('previo.datos_nuevo->destino_entrega', 'h.datos_nuevo->destino_entrega');
+                })->count();
+        });
+        $ayudas = Cache::remember($this->clave($usuarioId, $fecha).':ayudas', 30, function () use ($usuarioId, $fecha) {
+            $inicio = CarbonImmutable::parse($fecha, config('app.timezone'))->startOfDay();
+            $confirmadas = DB::table('historial_cambios_orden as h')
+                ->join('ordenes as o', 'o.id', '=', 'h.orden_id')
+                ->where('o.estado', '!=', 'cancelado')
+                ->whereNull('h.orden_detalle_id')
+                ->where('h.created_at', '>=', $inicio->toDateTimeString())
+                ->where('h.created_at', '<', $inicio->addDay()->toDateTimeString())
+                ->where('h.datos_nuevo->origen', 'servicio_ayuda')
+                ->where('h.datos_nuevo->accion', 'confirmar')
+                ->where('h.datos_nuevo->ayudante_id', $usuarioId)
+                ->where('h.user_id', '!=', $usuarioId)
+                ->whereNotExists(function ($query) {
+                    $query->selectRaw('1')->from('historial_cambios_orden as automatica')
+                        ->whereColumn('automatica.orden_id', 'h.orden_id')
+                        ->where('automatica.datos_nuevo->origen', 'servicio_ayuda_automatica')
+                        ->whereColumn('automatica.user_id', 'h.datos_nuevo->ayudante_id')
+                        ->whereColumn('automatica.datos_nuevo->destino_entrega', 'h.datos_nuevo->destino_entrega');
+                })
+                ->whereNotExists(function ($query) use ($usuarioId) {
+                    $query->selectRaw('1')->from('historial_cambios_orden as cierre')
+                        ->whereColumn('cierre.orden_id', 'h.orden_id')
+                        ->whereNull('cierre.orden_detalle_id')
+                        ->where('cierre.user_id', $usuarioId)
+                        ->where('cierre.datos_nuevo->origen', 'servicio_ficha')
+                        ->where('cierre.datos_nuevo->accion', 'entregar')
+                        ->whereColumn('cierre.datos_nuevo->destino_entrega', 'h.datos_nuevo->destino_entrega');
+                })->count();
+            $automaticas = app(ServicioAyudasService::class)->creditos()
+                ->where('h.user_id', $usuarioId)
+                ->where('h.created_at', '>=', $inicio->toDateTimeString())
+                ->where('h.created_at', '<', $inicio->addDay()->toDateTimeString())->count();
+            return $confirmadas + $automaticas;
+        });
+        $puntos = (int) $total + $ayudas * 0.5;
+        $historial = $fecha !== CarbonImmutable::today(config('app.timezone'))->toDateString();
+        $metas = self::metasParaFecha($fecha);
+        if ($historial) $metas = array_values(array_filter($metas, fn ($meta) => $puntos >= $meta['cantidad']));
+
+        return [
+            'habilitado_desde' => self::HABILITADO_DESDE, 'es_historial' => $historial,
+            'usuario_id' => $usuarioId, 'fecha' => $fecha,
+            'fichas_cerradas' => (int) $total, 'fichas_ayudadas' => (int) $ayudas,
+            'puntos' => $puntos, 'metas' => $metas,
+        ];
+    }
+
+    public function invalidar(int $usuarioId, ?string $fecha = null): void
+    {
+        Cache::forget($this->clave($usuarioId, $fecha ?? now()->toDateString()));
+        Cache::forget($this->clave($usuarioId, $fecha ?? now()->toDateString()).':ayudas');
+    }
+
+    private function clave(int $usuarioId, string $fecha): string
+    {
+        return "servicio:logros:v3:$usuarioId:$fecha";
+    }
+}

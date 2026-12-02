@@ -81,6 +81,18 @@ class ServicioAsignacionAutomaticaService
         );
     }
 
+    /** Mismo registro de presencia que utiliza el reparto de fichas operativas. */
+    public function meserosConSesionActiva(): Collection
+    {
+        return collect($this->sesionesVigentes())->pluck('user_id')
+            ->map(fn ($id) => (int) $id)->unique()->values();
+    }
+
+    public function enPausaDeAsignacion(int $meseroId): bool
+    {
+        return Cache::has($this->clavePausa($meseroId));
+    }
+
     private function registrarSesion(int $meseroId, string $sessionId): void
     {
         $sesiones = $this->sesionesVigentes();
@@ -131,7 +143,7 @@ class ServicioAsignacionAutomaticaService
             $colaboracion = app(ServicioColaboracionService::class);
             foreach ($pendientes as $orden) {
                 $destinos = $orden->detalles->pluck('destino_entrega')->unique()->values();
-                if ($destinos->isEmpty()) $destinos = collect([$orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar']);
+                if ($destinos->isEmpty()) $destinos = collect([$this->destinoPredeterminado($orden)]);
                 if ($destinos->count() > 1) {
                     foreach ($orden->asignacionesServicio as $asignacion) {
                         if (isset($cargas[$asignacion->mesero_id])) $cargas[$asignacion->mesero_id]++;
@@ -143,7 +155,7 @@ class ServicioAsignacionAutomaticaService
 
             foreach ($pendientes as $orden) {
                 $destinos = $orden->detalles->pluck('destino_entrega')->unique()->values();
-                if ($destinos->isEmpty()) $destinos = collect([$orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar']);
+                if ($destinos->isEmpty()) $destinos = collect([$this->destinoPredeterminado($orden)]);
                 $esMixta = $destinos->count() > 1;
                 if ($esMixta && $orden->mesero_id) {
                     // El campo global antiguo no debe unir las dos fichas virtuales.
@@ -158,7 +170,7 @@ class ServicioAsignacionAutomaticaService
                     if ($esMixta && $orden->asignacionesServicio->contains('destino_entrega', $destino)) continue;
                     if (!$esMixta && $orden->mesero_id) continue;
 
-                    $candidatos = $orden->tipo_orden === 'delivery'
+                    $candidatos = $destino === 'delivery'
                         ? $meseros->filter(fn ($item) => (bool) $item->asignacion_delivery_automatica)
                         : $meseros;
                     $mesero = $candidatos
@@ -168,7 +180,7 @@ class ServicioAsignacionAutomaticaService
                     // Un delivery sin repartidor automático elegible permanece en
                     // la cola común, pero no debe frenar el reparto de las demás fichas.
                     if (!$mesero) {
-                        if ($orden->tipo_orden === 'delivery') continue 2;
+                        if ($destino === 'delivery') continue;
                         break 2;
                     }
 
@@ -206,6 +218,15 @@ class ServicioAsignacionAutomaticaService
     private function clavePausa(int $meseroId): string
     {
         return 'servicio:asignacion:pausa:' . $meseroId;
+    }
+
+    private function destinoPredeterminado(Orden $orden): string
+    {
+        return match ($orden->tipo_orden ?: 'dine-in') {
+            'delivery' => 'delivery',
+            'to-go' => 'llevar',
+            default => 'mesa',
+        };
     }
 
     private function claveOcupado(int $meseroId): string

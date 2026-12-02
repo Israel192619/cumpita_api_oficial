@@ -6,6 +6,7 @@ use App\Events\CajaActualizadaEvent;
 use App\Events\ServicioFichaActualizadaEvent;
 use App\Models\Orden;
 use App\Models\PagoOrden;
+use App\Models\PagoOrdenCorreccion;
 use App\Models\Caja;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -17,7 +18,7 @@ class PagoOrdenController extends Controller
      */
     public function index(Request $request)
     {
-        $query = PagoOrden::with('orden', 'caja', 'usuario:id,name,username');
+        $query = PagoOrden::with('orden', 'caja', 'usuario:id,name,username', 'correcciones.usuario:id,name,username');
 
         if ($request->has('id_orden')) {
             $query->where('id_orden', $request->input('id_orden'));
@@ -288,6 +289,93 @@ class PagoOrdenController extends Controller
         return response()->json([
             'error' => 'No está permitido modificar un pago registrado.'
         ], 403);
+    }
+
+    /**
+     * Corrige únicamente el medio de cobro, sin alterar el importe aplicado.
+     * El movimiento original queda trazable mediante pago_orden_correcciones.
+     */
+    public function corregirMetodo(Request $request, PagoOrden $pago)
+    {
+        $usuario = auth('api')->user();
+        $rol = mb_strtolower(trim($usuario?->role?->nombre ?? ''));
+        abort_unless(in_array($rol, ['cajero', 'caja'], true), 403,
+            'Solo un cajero puede corregir el método de pago.');
+
+        $data = $request->validate([
+            'metodo_pago' => ['required', 'in:efectivo,qr'],
+            'motivo' => ['required', 'string', 'min:4', 'max:500'],
+        ]);
+
+        $resultado = DB::transaction(function () use ($pago, $data, $usuario) {
+            $pago = PagoOrden::with('caja')->lockForUpdate()->findOrFail($pago->id);
+            abort_unless($pago->tipo_pago === 'pago', 422,
+                'Las devoluciones no se corrigen desde el historial de pagos.');
+            abort_if($pago->metodo_pago === $data['metodo_pago'], 422,
+                'Selecciona un método diferente al registrado.');
+
+            $cajaAnteriorId = $pago->caja_id;
+            $montoRecibidoAnterior = $pago->monto_recibido;
+            $cambioDevueltoAnterior = $pago->cambio_devuelto;
+            $cajaNuevaId = null;
+
+            if ($pago->metodo_pago === 'efectivo') {
+                abort_unless(
+                    $pago->caja
+                    && $pago->caja->estado === 'abierta'
+                    && $pago->caja->estaDisponiblePara((int) $usuario->id),
+                    422,
+                    'La caja de este pago ya está cerrada o no te pertenece; no se puede cambiar su método.'
+                );
+            }
+
+            if ($data['metodo_pago'] === 'efectivo') {
+                $caja = Caja::where(function ($query) use ($usuario) {
+                        $query->where('user_id', $usuario->id)
+                            ->orWhereHas('usuarios', fn ($usuarios) => $usuarios->where('users.id', $usuario->id));
+                    })
+                    ->where('estado', 'abierta')
+                    ->lockForUpdate()
+                    ->first();
+                abort_unless($caja, 422,
+                    'Necesitas una caja abierta para corregir este pago a efectivo.');
+                $cajaNuevaId = $caja->id;
+            }
+
+            PagoOrdenCorreccion::create([
+                'pago_orden_id' => $pago->id,
+                'user_id' => $usuario->id,
+                'metodo_anterior' => $pago->metodo_pago,
+                'metodo_nuevo' => $data['metodo_pago'],
+                'caja_anterior_id' => $cajaAnteriorId,
+                'caja_nueva_id' => $cajaNuevaId,
+                'monto_recibido_anterior' => $montoRecibidoAnterior,
+                'cambio_devuelto_anterior' => $cambioDevueltoAnterior,
+                'motivo' => trim($data['motivo']),
+            ]);
+
+            $pago->metodo_pago = $data['metodo_pago'];
+            $pago->caja_id = $cajaNuevaId;
+            if ($data['metodo_pago'] === 'qr') {
+                $pago->monto_recibido = $pago->monto_pagado;
+                $pago->cambio_devuelto = 0;
+            }
+            $pago->save();
+
+            return [
+                'pago' => $pago->fresh(['caja', 'usuario:id,name,username', 'correcciones.usuario:id,name,username']),
+                'cajas' => collect([$cajaAnteriorId, $cajaNuevaId])->filter()->unique()->values()->all(),
+            ];
+        });
+
+        foreach ($resultado['cajas'] as $cajaId) {
+            event(new CajaActualizadaEvent((int) $cajaId, 'metodo_pago_corregido'));
+        }
+
+        return response()->json([
+            'message' => 'Método de pago corregido correctamente.',
+            'pago' => $resultado['pago'],
+        ]);
     }
 
     /**

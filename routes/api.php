@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Auth\AuthController;
+use App\Http\Controllers\Auth\TvAuthController;
 use App\Http\Controllers\AjusteStockController;
 use App\Http\Controllers\Auth\ReestablecerContrasenaController;
 use App\Http\Controllers\CategoriaController;
@@ -36,8 +37,14 @@ Route::get('/', function () {
     return response()->json(['message' => 'Hello world!']);
 });
 
+Route::get('servicio/miniaturas/{archivo}', \App\Http\Controllers\ServicioMiniaturaController::class)
+    ->where('archivo', '[A-Za-z0-9_-]+\.(?i:jpe?g|png|webp)');
+
 Route::post('/register', [AuthController::class, 'register']);
 Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
+Route::post('auth/tv/login', [TvAuthController::class, 'login'])->middleware('throttle:10,1');
+Route::post('auth/tv/refresh', [TvAuthController::class, 'refresh'])->middleware('throttle:30,1');
+Route::post('auth/tv/logout', [TvAuthController::class, 'logout'])->middleware('throttle:30,1');
 Route::post('/olvide-mi-contrasena', [ReestablecerContrasenaController::class, 'olvideMiContrasena']);
 Route::post('/reestablecer-contrasena', [ReestablecerContrasenaController::class, 'reestablecerContrasena']);
 
@@ -59,17 +66,30 @@ Route::middleware('jwt')->group(function () {
     Route::delete('web-push/subscriptions', [WebPushSubscriptionController::class, 'destroy']);
 
     Route::middleware('access:admin')->group(function () {
+        Route::get('auth/tv/devices', [TvAuthController::class, 'index']);
+        Route::delete('auth/tv/devices/{device}', [TvAuthController::class, 'destroy']);
+        Route::get('servicio/logros', [\App\Http\Controllers\ServicioLogrosAdminController::class, 'index']);
         Route::get('dashboard', [DashboardController::class, 'index']);
         Route::get('reportes/ventas', [ReporteController::class, 'ventas']);
         Route::get('reportes/productos', [ReporteController::class, 'productos']);
+        Route::get('reportes/rentabilidad', [ReporteController::class, 'rentabilidad']);
+        Route::get('costos-productos', [\App\Http\Controllers\CosteoProductoController::class, 'index']);
+        Route::get('costos-productos/{producto}', [\App\Http\Controllers\CosteoProductoController::class, 'show']);
+        Route::put('costos-productos/{producto}', [\App\Http\Controllers\CosteoProductoController::class, 'configurar']);
+        Route::put('costos-productos/{producto}/opciones/{opcion}', [\App\Http\Controllers\CosteoProductoController::class, 'configurarOpcion']);
+        Route::post('costos-productos/{producto}/compras', [\App\Http\Controllers\CosteoProductoController::class, 'recibir']);
         Route::get('reportes/caja', [ReporteController::class, 'caja']);
         Route::apiResource('roles', RoleController::class);
         Route::apiResource('users', UserController::class);
         Route::apiResource('estaciones-trabajo', EstacionTrabajoController::class);
         Route::apiResource('modificadores', ModificadorController::class);
         Route::apiResource('categorias', CategoriaController::class)->except(['index', 'show']);
+        Route::get('productos-excel/catalogo', [\App\Http\Controllers\ProductoImportController::class, 'catalogo']);
+        Route::post('productos-excel/preview', [\App\Http\Controllers\ProductoImportController::class, 'preview'])->middleware('throttle:10,1');
+        Route::post('productos-excel/confirmar', [\App\Http\Controllers\ProductoImportController::class, 'confirmar'])->middleware('throttle:10,1');
         Route::apiResource('productos', ProductoController::class)->except(['index', 'show']);
         Route::get('ajustes-stock', [AjusteStockController::class, 'index']);
+        Route::post('ajustes-stock/masivo', [AjusteStockController::class, 'storeBulk']);
         Route::post('ajustes-stock/{ajuste}/revertir', [AjusteStockController::class, 'revertir']);
         // El formulario de edición consulta GET /mesas/{mesa}; no excluir show.
         Route::put('mesas-plano', [MesaController::class, 'actualizarPlano']);
@@ -97,6 +117,7 @@ Route::middleware('jwt')->group(function () {
     });
 
     Route::middleware('access:pos')->group(function () {
+        Route::get('pos/ordenes-resumen', [OrdenController::class, 'resumenPos']);
         Route::post('productos/{producto}/stock-adjust', [ProductoController::class, 'ajustarStock']);
         Route::post('ajustes-stock', [AjusteStockController::class, 'store']);
         Route::post('ajustes-stock/lote', [AjusteStockController::class, 'storeBatch']);
@@ -105,9 +126,13 @@ Route::middleware('jwt')->group(function () {
         Route::get('ordenes/{orden}/cancelacion-info', [OrdenController::class, 'informacionCancelacion']);
         Route::post('ordenes/{orden}/cancelar-venta', [OrdenController::class, 'cancelarVenta']);
         Route::post('ordenes/{orden}/activar-preorden', [OrdenController::class, 'activarPreorden']);
+        Route::post('ordenes/{orden}/corregir-llegada', [OrdenController::class, 'corregirLlegadaPreorden']);
         Route::patch('ordenes/{orden}/delivery-cambio', [OrdenController::class, 'prepararCambioDelivery']);
+        Route::patch('ordenes/{orden}/mesa', [OrdenController::class, 'asignarMesaRapida']);
+        Route::patch('ordenes/{orden}/destino', [OrdenController::class, 'cambiarDestinoRapido']);
         Route::apiResource('ordenes', OrdenController::class)->only(['index', 'destroy']);
         Route::post('pagos-ordenes/dividido', [PagoOrdenController::class, 'storeDividido']);
+        Route::patch('pagos-ordenes/{pago}/metodo', [PagoOrdenController::class, 'corregirMetodo']);
         Route::apiResource('pagos-ordenes', PagoOrdenController::class);
     });
 
@@ -147,6 +172,7 @@ Route::middleware('jwt')->group(function () {
     Route::middleware('access:servicio')->group(function () {
         Route::get('servicio/mesas', [MesaController::class, 'index']);
         Route::patch('servicio/fichas/{orden}/mesa', [ServicioController::class, 'actualizarMesa']);
+        Route::patch('servicio/fichas/{orden}/destino', [ServicioController::class, 'actualizarDestino']);
         Route::get('servicio/productos', [ProductoController::class, 'index']);
         Route::post('servicio/reservas-stock/sincronizar', [ReservaStockController::class, 'sincronizar']);
         Route::delete('servicio/reservas-stock', [ReservaStockController::class, 'liberar']);
@@ -164,6 +190,7 @@ Route::middleware('jwt')->group(function () {
         Route::post('servicio/fichas/{orden}/toque-cocina', [ServicioController::class, 'solicitarAtencionCocina']);
         Route::post('servicio/fichas/{orden}/apoyar', [ServicioController::class, 'apoyar']);
         Route::post('servicio/fichas/{orden}/liberar', [ServicioController::class, 'liberar']);
+        Route::post('servicio/fichas/{orden}/ayuda', [ServicioController::class, 'resolverAyuda']);
         Route::post('servicio/detalles/{detalle}/colaborar', [ServicioController::class, 'colaborar']);
         Route::patch('servicio/detalles/{detalle}/confirmar', [ServicioController::class, 'confirmarDetalle']);
         Route::patch('servicio/detalles/{detalle}/desconfirmar', [ServicioController::class, 'desconfirmarDetalle']);

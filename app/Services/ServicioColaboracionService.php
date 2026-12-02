@@ -25,7 +25,7 @@ class ServicioColaboracionService
             'entregado_por' => $entregado ? ($ultimo->user?->name ?? 'Mesero') : null,
             'entregado_por_id' => $entregado ? $ultimo->user_id : null,
             'agregado_por' => $agregado?->user?->name,
-            'servido' => $entregado || $detalle->estado_cocina === 'servido',
+            'servido' => $entregado,
         ];
     }
 
@@ -41,5 +41,11 @@ class ServicioColaboracionService
             'datos_nuevo' => ['origen' => 'colaboracion_servicio', 'accion' => $accion],
         ]);
         $detalle->unsetRelation('historialCambios');
+        if ($accion === 'entregar') {
+            app(ServicioAyudasService::class)->registrar($detalle, $usuarioId);
+        }
+        if (in_array($accion, ['entregar', 'reabrir'], true)) {
+            app(ServicioAyudasService::class)->invalidar($detalle->orden_id);
+        }
     }
 }

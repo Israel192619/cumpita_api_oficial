@@ -70,7 +70,7 @@ class ReporteController extends Controller
             ->orderByDesc(DB::raw('SUM(orden_detalles.cantidad)'))
             ->get(['productos.id', 'productos.nombre', 'categorias.nombre as categoria',
                 DB::raw('SUM(orden_detalles.cantidad) as cantidad'),
-                DB::raw('SUM((orden_detalles.precio_unitario + COALESCE(extras_detalle.extras, 0)) * orden_detalles.cantidad) as total')])
+                DB::raw('SUM((orden_detalles.precio_unitario - COALESCE(orden_detalles.descuento_unitario, 0) + COALESCE(extras_detalle.extras, 0)) * orden_detalles.cantidad) as total')])
             ->map(fn ($fila) => ['id' => (int) $fila->id, 'nombre' => $fila->nombre, 'categoria' => $fila->categoria,
                 'cantidad' => (int) $fila->cantidad, 'total' => round((float) $fila->total, 2)])->values();
 
@@ -111,6 +111,50 @@ class ReporteController extends Controller
             ])->values(),
             'cajas' => Caja::with('user:id,name')->whereNotNull('fecha_cierre')->latest('fecha_cierre')->limit(100)->get(['id', 'user_id', 'fecha_cierre']),
         ]);
+    }
+
+    public function rentabilidad(Request $request)
+    {
+        [$data, $desde, $hasta] = $this->periodo($request, [
+            'categoria_id' => ['nullable', 'integer', 'exists:categorias,id'],
+            'producto_id' => ['nullable', 'integer', 'exists:productos,id'],
+        ]);
+        $fechaOperativa = "CASE WHEN tipo_flujo = 'preorden' THEN COALESCE(preorden_activada_en, fecha_orden, created_at) ELSE COALESCE(fecha_orden, created_at) END";
+        $ordenes = Orden::query()->operativas()->where('estado', '<>', 'cancelado')
+            ->whereBetween(DB::raw($fechaOperativa), [$desde, $hasta])->select('id');
+        $extras = DB::table('orden_detalle_opciones')->whereIn('orden_detalle_id', OrdenDetalle::query()->whereIn('orden_id', $ordenes)->select('id'))
+            ->selectRaw('orden_detalle_id, SUM(precio_extra) AS extras')->groupBy('orden_detalle_id');
+        $venta = '(d.precio_unitario - COALESCE(d.descuento_unitario, 0) + COALESCE(e.extras, 0)) * d.cantidad';
+        $filas = DB::table('orden_detalles as d')->whereIn('d.orden_id', $ordenes)
+            ->join('productos as p', 'p.id', '=', 'd.producto_id')
+            ->join('categorias as c', 'c.id', '=', 'p.categoria_id')
+            ->leftJoinSub($extras, 'e', fn ($join) => $join->on('e.orden_detalle_id', '=', 'd.id'))
+            ->when($data['categoria_id'] ?? null, fn ($q, $id) => $q->where('p.categoria_id', $id))
+            ->when($data['producto_id'] ?? null, fn ($q, $id) => $q->where('p.id', $id))
+            ->groupBy('p.id', 'p.nombre', 'c.nombre')->orderByDesc('cantidad')->orderBy('p.nombre')
+            ->selectRaw("p.id, p.nombre, c.nombre as categoria, SUM(d.cantidad) as cantidad, SUM($venta) as total,
+                SUM(CASE WHEN d.costo_unitario IS NULL THEN d.cantidad ELSE 0 END) as sin_costo,
+                SUM(CASE WHEN d.costo_unitario IS NOT NULL THEN $venta ELSE 0 END) as venta_con_costo,
+                SUM(d.costo_unitario * d.cantidad) as costo")
+            ->get()->map(function ($fila) {
+                $costo = $fila->costo === null ? null : round((float) $fila->costo, 2);
+                $venta = round((float) $fila->venta_con_costo, 2);
+                $ganancia = $costo === null ? null : round($venta - $costo, 2);
+                return ['id' => $fila->id, 'nombre' => $fila->nombre, 'categoria' => $fila->categoria,
+                    'cantidad' => (int) $fila->cantidad, 'total' => round((float) $fila->total, 2),
+                    'sin_costo' => (int) $fila->sin_costo, 'venta_con_costo' => $venta, 'costo' => $costo,
+                    'ganancia' => $ganancia, 'margen' => $ganancia !== null && $venta > 0 ? round($ganancia * 100 / $venta, 2) : null];
+            });
+        $ventaCosteada = $filas->sum('venta_con_costo');
+        $hayCosto = $filas->contains(fn ($fila) => $fila['costo'] !== null);
+        $ganancia = $hayCosto ? round($filas->sum('ganancia'), 2) : null;
+
+        return response()->json(['resumen' => [
+            'unidades_vendidas' => $filas->sum('cantidad'), 'unidades_sin_costo' => $filas->sum('sin_costo'),
+            'total_generado' => round($filas->sum('total'), 2), 'venta_con_costo' => round($ventaCosteada, 2),
+            'costo' => $hayCosto ? round($filas->sum('costo'), 2) : null, 'ganancia' => $ganancia,
+            'margen' => $ganancia !== null && $ventaCosteada > 0 ? round($ganancia * 100 / $ventaCosteada, 2) : null,
+        ], 'filas' => $filas]);
     }
 
     private function periodo(Request $request, array $reglas = []): array

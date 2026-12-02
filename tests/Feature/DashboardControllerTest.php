@@ -3,7 +3,6 @@
 namespace Tests\Feature;
 
 use App\Models\Categoria;
-use App\Models\Caja;
 use App\Models\EstacionTrabajo;
 use App\Models\Orden;
 use App\Models\OrdenDetalle;
@@ -39,9 +38,6 @@ class DashboardControllerTest extends TestCase
             'user_id' => $admin->id, 'numero_orden' => 10, 'subtotal' => 120, 'descuento' => 0,
             'total' => 120, 'estado' => 'preparando', 'estado_pago' => 'parcial', 'tipo_flujo' => 'normal',
         ]);
-        Caja::create([
-            'user_id' => $admin->id, 'monto_apertura' => 50, 'fecha_apertura' => now(), 'estado' => 'abierta',
-        ]);
         OrdenDetalle::create(['orden_id' => $orden->id, 'producto_id' => $pescado->id,
             'estacion_id' => $parrilla->id, 'cantidad' => 2, 'precio_unitario' => 50, 'estado_cocina' => 'pendiente']);
         OrdenDetalle::create(['orden_id' => $orden->id, 'producto_id' => $sopa->id,
@@ -63,8 +59,6 @@ class DashboardControllerTest extends TestCase
             ->assertJsonPath('kpis.venta_total', 90)
             ->assertJsonPath('kpis.qr', 70)
             ->assertJsonPath('kpis.efectivo', 20)
-            ->assertJsonPath('kpis.efectivo_esperado', 70)
-            ->assertJsonPath('kpis.total_caja_qr', 140)
             ->assertJsonPath('kpis.cantidad_ordenes', 1)
             ->assertJsonPath('kpis.ticket_promedio', 90)
             ->assertJsonPath('operacion.ordenes_pendientes', 1)
@@ -95,5 +89,30 @@ class DashboardControllerTest extends TestCase
             ->assertForbidden();
         $this->withToken(JWTAuth::fromUser($admin))->getJson('/api/dashboard?desde=2026-08-18&hasta=2026-08-01')
             ->assertUnprocessable();
+    }
+
+    public function test_no_suma_apertura_antigua_si_se_cierra_hoy_y_se_abre_otra_caja(): void
+    {
+        $admin = User::factory()->create(['role_id' => Role::create(['nombre' => 'Administrador'])->id]);
+        $this->travelTo(\Carbon\Carbon::parse('2026-11-28 12:00:00'));
+        $anterior = \App\Models\Caja::create(['user_id'=>$admin->id,'monto_apertura'=>400,'fecha_apertura'=>'2026-11-26 11:40:51','fecha_cierre'=>'2026-11-28 11:21:37','estado'=>'cerrada']);
+        $actual = \App\Models\Caja::create(['user_id'=>$admin->id,'monto_apertura'=>400,'fecha_apertura'=>'2026-11-28 11:21:47','estado'=>'abierta']);
+        $this->withToken(JWTAuth::fromUser($admin))->getJson('/api/dashboard?desde=2026-11-28&hasta=2026-11-28')
+            ->assertOk()->assertJsonPath('kpis.monto_apertura',400)->assertJsonPath('kpis.efectivo_esperado',400)->assertJsonPath('kpis.total_caja_qr',400);
+        $this->getJson('/api/dashboard?desde=2026-11-26&hasta=2026-11-28')->assertOk()->assertJsonPath('kpis.monto_apertura',800);
+        $this->assertSame('400.00',$anterior->fresh()->monto_apertura);$this->assertSame('400.00',$actual->fresh()->monto_apertura);
+        $this->assertSame('cerrada',$anterior->fresh()->estado);$this->assertDatabaseCount('cajas',2);
+    }
+
+    public function test_conserva_movimientos_de_hoy_en_cajas_antiguas_sin_repetir_su_apertura(): void
+    {
+        $admin = User::factory()->create(['role_id' => Role::create(['nombre' => 'Administrador'])->id]);
+        $this->travelTo(\Carbon\Carbon::parse('2026-11-28 12:00:00'));
+        $caja = \App\Models\Caja::create(['user_id'=>$admin->id,'monto_apertura'=>400,'fecha_apertura'=>'2026-11-26 11:40:51','estado'=>'abierta']);
+        \App\Models\MovimientoCaja::create(['caja_id'=>$caja->id,'usuario_id'=>$admin->id,'tipo'=>'INGRESO','monto'=>100,'motivo'=>'Ingreso hoy','estado'=>'ACTIVO']);
+        \App\Models\MovimientoCaja::create(['caja_id'=>$caja->id,'usuario_id'=>$admin->id,'tipo'=>'RETIRO','monto'=>20,'motivo'=>'Retiro hoy','estado'=>'ACTIVO']);
+        \App\Models\GastoCaja::create(['caja_id'=>$caja->id,'usuario_id'=>$admin->id,'categoria'=>'OTROS','concepto'=>'Gasto hoy','monto'=>10,'estado'=>'ACTIVO']);
+        $this->withToken(JWTAuth::fromUser($admin))->getJson('/api/dashboard?desde=2026-11-28&hasta=2026-11-28')
+            ->assertOk()->assertJsonPath('kpis.monto_apertura',0)->assertJsonPath('kpis.ingresos_caja',100)->assertJsonPath('kpis.retiros_caja',20)->assertJsonPath('kpis.gastos_caja',10)->assertJsonPath('kpis.efectivo_esperado',70);
     }
 }

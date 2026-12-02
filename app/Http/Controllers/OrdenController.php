@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\CosteoProductoService;
+
 use App\Events\OrdenCreadaEvent;
 use App\Jobs\SendGrillOrderPush;
 use App\Events\OrdenCocinaActualizadaEvent;
@@ -15,6 +17,7 @@ use App\Models\OrdenDetalle;
 use App\Models\OrdenDetalleOpcion;
 use App\Models\PagoOrden;
 use App\Models\Cliente;
+use App\Models\ClienteProductoDescuento;
 use App\Models\Caja;
 use App\Models\Producto;
 use App\Models\ProductoCombinacion;
@@ -31,6 +34,142 @@ use Illuminate\Database\QueryException;
 class OrdenController extends Controller
 {
     /**
+     * Lista liviana para los contadores y modales del POS.
+     * El detalle completo se consulta únicamente al abrir o editar una orden.
+     */
+    public function cambiarDestinoRapido(Request $request, Orden $orden)
+    {
+        $data = $request->validate(['tipo_orden' => 'required|in:dine-in,to-go,delivery', 'tipo_actual' => 'required|in:dine-in,to-go,delivery']);
+        $orden = DB::transaction(function () use ($orden, $data) {
+            $orden = Orden::lockForUpdate()->findOrFail($orden->id);
+            abort_if(in_array($orden->estado, ['cancelado', 'entregado'], true) || $orden->estado_solicitud === 'rechazada', 422, 'Esta orden ya no admite cambios de destino.');
+            abort_unless($orden->tipo_orden === $data['tipo_actual'], 409, 'El destino cambió. Actualiza la lista antes de continuar.');
+            $actual = match ($orden->tipo_orden) { 'to-go' => 'llevar', 'delivery' => 'delivery', default => 'mesa' };
+            $detalles = $orden->detalles()->lockForUpdate()->get();
+            abort_if($detalles->map(fn ($d) => $d->destino_entrega ?: $actual)->unique()->count() > 1, 422, 'El pedido es mixto. Usa Editar para cambiar el destino de cada producto.');
+            abort_if($detalles->isEmpty(), 422, 'El pedido no tiene productos.');
+            if ($orden->tipo_orden === $data['tipo_orden']) return $orden->load('mesa');
+            $colaboracion = app(\App\Services\ServicioColaboracionService::class);
+            abort_if($detalles->contains(fn ($d) => !empty($colaboracion->estado($d)['llevando_por_id'])), 422, 'Hay productos en traslado. Finaliza o cancela el traslado antes de cambiar el destino.');
+            $antes = $orden->only(['tipo_orden', 'mesa_id']);
+            $destino = match ($data['tipo_orden']) { 'to-go' => 'llevar', 'delivery' => 'delivery', default => 'mesa' };
+            $orden->detalles()->update(['destino_entrega' => $destino]);
+            app(\App\Services\OrdenDestinoService::class)->sincronizar($orden);
+            $orden->update(['version' => ($orden->version ?? 0) + 1]);
+            HistorialCambioOrden::create(['orden_id' => $orden->id, 'user_id' => auth('api')->id(), 'tipo_cambio' => 'estado_cambiado', 'datos_anterior' => $antes, 'datos_nuevo' => ['origen' => 'pos_destino_rapido', 'tipo_orden' => $orden->tipo_orden, 'destino_entrega' => $destino]]);
+            return $orden->load('mesa');
+        });
+        $this->emitirEventoSeguro(new OrdenCocinaActualizadaEvent($orden), 'destino', $orden->id);
+        $this->emitirEventoSeguro(ServicioFichaActualizadaEvent::desdeOrden($orden, 'destino'), 'destino', $orden->id);
+        if ($orden->tipo_flujo === 'preorden') $this->emitirEventoSeguro(new PreordenActualizadaEvent($orden), 'destino', $orden->id);
+        return response()->json(['message' => 'Destino actualizado.', 'orden' => $orden->only(['id','tipo_orden','mesa_id','delivery_monto_esperado','delivery_cambio_preparado','delivery_cambio_preparado_por','delivery_cambio_preparado_en']), 'mesa' => $orden->mesa]);
+    }
+
+    public function asignarMesaRapida(Request $request, Orden $orden)
+    {
+        $data = $request->validate(['mesa_id' => 'required|integer|exists:mesas,id', 'mesa_actual_id' => 'present|nullable|integer']);
+        $orden = DB::transaction(function () use ($orden, $data) {
+            $orden = Orden::lockForUpdate()->findOrFail($orden->id);
+            abort_if(in_array($orden->estado, ['cancelado', 'entregado'], true) || $orden->estado_solicitud === 'rechazada', 422, 'Esta orden ya no admite cambios de mesa.');
+            abort_unless($orden->tipo_orden === 'dine-in', 422, 'Solo los pedidos para mesa admiten asignación de mesa.');
+            abort_unless(($orden->mesa_id === null ? null : (int) $orden->mesa_id) === ($data['mesa_actual_id'] === null ? null : (int) $data['mesa_actual_id']), 409, 'La mesa cambió mientras editabas. Actualiza las órdenes y vuelve a intentar.');
+            if ((int) $orden->mesa_id !== (int) $data['mesa_id']) {
+                $antes = $orden->mesa_id;
+                $orden->update(['mesa_id' => $data['mesa_id'], 'version' => ($orden->version ?? 0) + 1]);
+                HistorialCambioOrden::create(['orden_id' => $orden->id, 'user_id' => auth('api')->id(), 'tipo_cambio' => 'estado_cambiado', 'datos_anterior' => ['mesa_id' => $antes], 'datos_nuevo' => ['origen' => 'pos_mesa_rapida', 'mesa_id' => $data['mesa_id']]]);
+            }
+            return $orden->load('mesa');
+        });
+        $this->emitirEventoSeguro(new OrdenCocinaActualizadaEvent($orden), 'mesa', $orden->id);
+        $this->emitirEventoSeguro(ServicioFichaActualizadaEvent::desdeOrden($orden, 'mesa'), 'mesa', $orden->id);
+        if ($orden->tipo_flujo === 'preorden') $this->emitirEventoSeguro(new PreordenActualizadaEvent($orden), 'mesa', $orden->id);
+        return response()->json(['orden_id' => $orden->id, 'mesa_id' => $orden->mesa_id, 'mesa' => $orden->mesa, 'message' => 'Mesa actualizada.']);
+    }
+
+    public function resumenPos(?\App\Services\PreordenActivationService $activacionPreorden = null)
+    {
+        ($activacionPreorden ?? app(\App\Services\PreordenActivationService::class))->activarDeliveriesProximos();
+        $fecha = now()->toDateString();
+
+        $ordenes = Orden::query()
+            ->select([
+                'ordenes.id', 'ordenes.cliente_id', 'ordenes.mesa_id', 'ordenes.numero_orden',
+                'ordenes.tipo_orden', 'ordenes.tipo_flujo', 'ordenes.estado_preorden',
+                'ordenes.estado_solicitud', 'ordenes.fecha_orden', 'ordenes.fecha_programada',
+                'ordenes.preorden_activada_en', 'ordenes.subtotal', 'ordenes.descuento',
+                'ordenes.total', 'ordenes.estado', 'ordenes.estado_pago',
+                'ordenes.delivery_monto_esperado', 'ordenes.delivery_cambio_preparado',
+                'ordenes.delivery_cambio_preparado_por', 'ordenes.delivery_cambio_preparado_en',
+                'ordenes.created_at', 'ordenes.entregada_en',
+            ])
+            ->leftJoin('clientes', 'clientes.id', '=', 'ordenes.cliente_id')
+            ->leftJoin('mesas', 'mesas.id', '=', 'ordenes.mesa_id')
+            ->leftJoin('users as delivery_preparado_por', 'delivery_preparado_por.id', '=', 'ordenes.delivery_cambio_preparado_por')
+            ->addSelect([
+                'clientes.nombre as cliente_nombre_resumen',
+                'clientes.telefono as cliente_telefono_resumen',
+                'mesas.numero as mesa_numero_resumen',
+                'delivery_preparado_por.name as delivery_preparado_por_nombre_resumen',
+            ])
+            ->withSum('pagos as pagos_total', 'monto_pagado')
+            ->withMax('cambiosMesero as ultimo_cambio_mesero_en', 'created_at')
+            ->where(fn ($query) => $query->whereNull('ordenes.estado_solicitud')->orWhereIn('ordenes.estado_solicitud', ['aceptada', 'rechazada']))
+            ->where(function ($query) use ($fecha) {
+                $query->whereDate('ordenes.fecha_orden', $fecha)
+                    ->orWhere(function ($query) use ($fecha) {
+                        $query->whereNull('ordenes.fecha_orden')->whereDate('ordenes.created_at', $fecha);
+                    })
+                    ->orWhere(function ($query) use ($fecha) {
+                        $query->where('ordenes.tipo_flujo', 'preorden')
+                            ->where('ordenes.estado_preorden', 'programada')
+                            ->where('ordenes.estado', '!=', 'cancelado')
+                            ->whereDate('ordenes.fecha_programada', $fecha);
+                    });
+            })
+            ->orderByDesc('ordenes.created_at')
+            ->get()
+            ->map(function (Orden $orden) {
+                $pagado = (float) ($orden->pagos_total ?? 0);
+
+                return [
+                    'id' => $orden->id,
+                    'numero_orden' => $orden->numero_orden,
+                    'cliente_id' => $orden->cliente_id,
+                    'cliente_nombre' => $orden->cliente_nombre_resumen,
+                    'cliente_telefono' => $orden->cliente_telefono_resumen,
+                    'mesa_id' => $orden->mesa_id,
+                    'mesa' => $orden->mesa_id ? ['id' => $orden->mesa_id, 'numero' => $orden->mesa_numero_resumen] : null,
+                    'tipo_orden' => $orden->tipo_orden,
+                    'tipo_flujo' => $orden->tipo_flujo,
+                    'estado_preorden' => $orden->estado_preorden,
+                    'estado_solicitud' => $orden->estado_solicitud,
+                    'fecha_orden' => $orden->fecha_orden?->toIso8601String(),
+                    'fecha_programada' => $orden->fecha_programada?->toIso8601String(),
+                    'preorden_activada_en' => $orden->preorden_activada_en?->toIso8601String(),
+                    'subtotal' => (float) $orden->subtotal,
+                    'descuento' => (float) $orden->descuento,
+                    'total' => (float) $orden->total,
+                    'estado' => $orden->estado,
+                    'estado_pago' => $orden->estado_pago,
+                    'saldo_pendiente' => $orden->estado === 'cancelado'
+                        ? 0
+                        : round(max(0, (float) $orden->total - $pagado), 2),
+                    'ultimo_cambio_mesero_en' => $orden->ultimo_cambio_mesero_en,
+                    'delivery_monto_esperado' => $orden->delivery_monto_esperado !== null ? (float) $orden->delivery_monto_esperado : null,
+                    'delivery_cambio_preparado' => (bool) $orden->delivery_cambio_preparado,
+                    'delivery_cambio_preparado_por' => $orden->delivery_cambio_preparado_por,
+                    'delivery_cambio_preparado_por_nombre' => $orden->delivery_preparado_por_nombre_resumen,
+                    'delivery_cambio_preparado_en' => $orden->delivery_cambio_preparado_en?->toIso8601String(),
+                    'created_at' => $orden->created_at?->toIso8601String(),
+                    'entregada_en' => $orden->entregada_en?->toIso8601String(),
+                ];
+            })
+            ->values();
+
+        return response()->json(['ordenes' => $ordenes]);
+    }
+
+    /**
      * Display a listing of the resource.
      */
     public function index(Request $request, ?\App\Services\PreordenActivationService $activacionPreorden = null)
@@ -40,7 +179,10 @@ class OrdenController extends Controller
             ->where(fn ($query) => $query->whereNull('estado_solicitud')->orWhereIn('estado_solicitud', ['aceptada', 'rechazada']))
             ->withMax('cambiosMesero as ultimo_cambio_mesero_en', 'created_at')
             ->when($request->filled('tipo_flujo'), fn ($query) => $query->where('tipo_flujo', $request->input('tipo_flujo')))
-            ->when($request->filled('estado_preorden'), fn ($query) => $query->where('estado_preorden', $request->input('estado_preorden')));
+            ->when($request->filled('estado_preorden'), function ($query) use ($request) {
+                $query->where('estado_preorden', $request->input('estado_preorden'));
+                if ($request->input('estado_preorden') === 'programada') $query->where('estado', '!=', 'cancelado');
+            });
 
         if ($request->boolean('paginated')) {
             $request->validate([
@@ -163,8 +305,10 @@ class OrdenController extends Controller
             'items.*.producto_id' => 'required|exists:productos,id',
             'items.*.cantidad' => 'required|integer|min:1',
             'items.*.precio_unitario' => 'required|numeric|min:0',
+            'items.*.descuento_tipo' => 'nullable|in:porcentaje,monto',
+            'items.*.descuento_valor' => 'nullable|numeric|min:0',
             'items.*.nota' => 'nullable|string|max:255',
-            'items.*.destino_entrega' => 'nullable|in:mesa,llevar',
+            'items.*.destino_entrega' => 'nullable|in:mesa,llevar,delivery',
             'items.*.combinacion_id' => 'nullable|integer|exists:producto_combinaciones,id',
             'items.*.modificadores' => 'nullable|array',
             'items.*.modificadores.*.modificador_opcion_id' => 'required_with:items.*.modificadores|exists:modificador_opciones,id',
@@ -263,9 +407,9 @@ class OrdenController extends Controller
                 'fecha_programada' => $tipoFlujo === 'preorden' ? $request->fecha_programada : null,
                 'tipo_flujo' => $tipoFlujo,
                 'estado_preorden' => $tipoFlujo === 'preorden' ? 'programada' : null,
-                'subtotal' => $request->subtotal,
-                'descuento' => $request->descuento ?? 0,
-                'total' => $request->total,
+                'subtotal' => 0,
+                'descuento' => 0,
+                'total' => 0,
                 'estado' => 'pendiente',
                 'observaciones' => $request->observaciones,
                 'tipo_orden' => $request->tipo_orden ?? 'dine-in',
@@ -297,10 +441,13 @@ class OrdenController extends Controller
                     }
                 }
 
+                $costo = CosteoProductoService::captura($producto, array_column($item['modificadores'] ?? [], 'modificador_opcion_id'), $opcionesConStock);
                 // Cada unidad es un detalle independiente para que Cocina, Parrilla y Servicio
                 // puedan finalizarla sin afectar a las demás unidades del mismo producto.
                 for ($unidad = 0; $unidad < (int) $item['cantidad']; $unidad++) {
+                    $descuento = $this->resolverDescuentoProducto($clienteId, $producto, $item);
                     $ordenDetalle = OrdenDetalle::create([
+                        ...$costo,
                         'orden_id' => $orden->id,
                         'producto_id' => $item['producto_id'],
                         'producto_combinacion_id' => $combinacion?->id,
@@ -308,10 +455,16 @@ class OrdenController extends Controller
                         'estacion_id' => $producto->estacion_id,
                         'cantidad' => 1,
                         'precio_unitario' => $item['precio_unitario'],
+                        'descuento_tipo' => $descuento['tipo'],
+                        'descuento_valor' => $descuento['valor'],
+                        'descuento_unitario' => $descuento['monto'],
                         'nota' => $item['nota'] ?? null,
-                        'destino_entrega' => ($request->tipo_orden ?? 'dine-in') === 'dine-in'
-                            ? ($item['destino_entrega'] ?? 'mesa')
-                            : 'llevar',
+                        'destino_entrega' => $item['destino_entrega']
+                            ?? match ($request->tipo_orden ?? 'dine-in') {
+                                'delivery' => 'delivery',
+                                'to-go' => 'llevar',
+                                default => 'mesa',
+                            },
                         'estado_cocina' => 'pendiente',
                     ]);
 
@@ -332,6 +485,9 @@ class OrdenController extends Controller
                 }
             }
 
+            $this->recalcularTotales($orden);
+            app(\App\Services\OrdenDestinoService::class)->sincronizar($orden);
+
             if ($request->filled('reserva_sesion_id')) {
                 ReservaStock::where('sesion_id', $request->reserva_sesion_id)->delete();
                 ReservaStockModificador::where('sesion_id', $request->reserva_sesion_id)->delete();
@@ -351,6 +507,8 @@ class OrdenController extends Controller
             }
 
             if ($orden->esPreordenProgramada()) {
+                app(\App\Services\PreordenAsignacionService::class)->asegurarAsignacion($orden->id);
+                $orden->refresh();
                 $this->emitirEventoSeguro(new PreordenActualizadaEvent($orden, 'preorden_creada'), 'preorden_creada', $orden->id);
             } else {
                 $this->emitirEventoSeguro(new OrdenCreadaEvent($orden), 'orden_creada', $orden->id);
@@ -449,7 +607,7 @@ class OrdenController extends Controller
      */
     public function show(string $id)
     {
-        $orden = Orden::with('user', 'cliente', 'mesa', 'pagos', 'detalles.producto.combinaciones.opciones', 'detalles.estacion', 'detalles.opciones.modificadorOpcion')->findOrFail($id);
+        $orden = Orden::with('user', 'cliente', 'mesa', 'pagos.correcciones.usuario:id,name,username', 'detalles.producto.combinaciones.opciones', 'detalles.estacion', 'detalles.opciones.modificadorOpcion')->findOrFail($id);
         $this->autorizarMeseroSobrePreorden($orden);
         
         if (!$orden) {
@@ -488,12 +646,19 @@ class OrdenController extends Controller
             'items.*.orden_detalle_id' => 'nullable|integer',
             'items.*.cantidad' => 'required_with:items|integer|min:1',
             'items.*.precio_unitario' => 'required_with:items|numeric|min:0',
+            'items.*.descuento_tipo' => 'nullable|in:porcentaje,monto',
+            'items.*.descuento_valor' => 'nullable|numeric|min:0',
             'items.*.nota' => 'nullable|string|max:255',
-            'items.*.destino_entrega' => 'nullable|in:mesa,llevar',
+            'items.*.destino_entrega' => 'nullable|in:mesa,llevar,delivery',
             'items.*.combinacion_id' => 'nullable|integer|exists:producto_combinaciones,id',
             'items.*.modificadores' => 'nullable|array',
             'items.*.modificadores.*.modificador_opcion_id' => 'required_with:items.*.modificadores|exists:modificador_opciones,id',
             'items.*.modificadores.*.precio_extra' => 'required_with:items.*.modificadores|numeric|min:0',
+            'devolucion' => 'sometimes|required|array',
+            'devolucion.metodo_pago' => 'required_with:devolucion|in:efectivo,qr',
+            'devolucion.monto_recibido' => 'required_with:devolucion|numeric|min:0.01',
+            'devolucion.monto_pagado' => 'required_with:devolucion|numeric|min:0.01',
+            'devolucion.cambio_devuelto' => 'nullable|numeric|min:0',
         ]);
 
         if ($validator->fails()) {
@@ -502,7 +667,9 @@ class OrdenController extends Controller
 
         try {
             $historialIds = [];
-            $ordenActualizada = DB::transaction(function () use ($request, $id, &$historialIds) {
+            $cajaIdDevolucion = null;
+            $devolucionRegistrada = false;
+            $ordenActualizada = DB::transaction(function () use ($request, $id, &$historialIds, &$cajaIdDevolucion, &$devolucionRegistrada) {
                 $orden = Orden::lockForUpdate()->findOrFail($id);
                 $esSolicitudCliente = $orden->origen_registro === 'cliente' && in_array($orden->estado_solicitud, ['pendiente', 'vencida'], true);
                 abort_if((int) $orden->version !== (int) $request->expected_version, 409,
@@ -519,13 +686,14 @@ class OrdenController extends Controller
                 } elseif ($request->filled('cliente_nombre')) {
                     $clienteId = $this->resolverClientePorNombre($request->cliente_nombre, $request->cliente_telefono);
                 }
+                $mismoCliente = (int) $clienteId === (int) $orden->cliente_id;
 
                 if (!$clienteId && !$this->esEdicionActivaDesdeServicio($orden)) {
                     throw new \InvalidArgumentException('El cliente es obligatorio para actualizar una orden.');
                 }
 
                 $updateData = [];
-                foreach (['mesa_id', 'tipo_orden', 'subtotal', 'observaciones'] as $campo) {
+                foreach (['mesa_id', 'tipo_orden', 'observaciones'] as $campo) {
                     if ($request->has($campo)) {
                         $updateData[$campo] = $request->input($campo);
                     }
@@ -560,12 +728,6 @@ class OrdenController extends Controller
                     $updateData['estado_preorden'] = $tipoFlujo === 'preorden'
                         ? ($orden->estado_preorden ?: 'programada')
                         : null;
-                }
-                if ($request->has('descuento')) {
-                    $updateData['descuento'] = $request->descuento ?? 0;
-                }
-                if ($request->has('total')) {
-                    $updateData['total'] = $request->total;
                 }
                 if (($request->has('total') && (float) $request->total !== (float) $orden->total)
                     || ($request->has('tipo_orden') && $request->tipo_orden !== $orden->tipo_orden)) {
@@ -602,7 +764,8 @@ class OrdenController extends Controller
                         ReservaStock::where('sesion_id', $orden->codigo_publico)->delete();
                         ReservaStockModificador::where('sesion_id', $orden->codigo_publico)->delete();
                     }
-                    $huboUnidadesNuevas = $this->sincronizarDetallesOrden($orden, $request->items, $usuarioId, $historialIds, !$esSolicitudCliente);
+                    $huboUnidadesNuevas = $this->sincronizarDetallesOrden($orden, $request->items, $usuarioId, $historialIds, !$esSolicitudCliente, $mismoCliente);
+                    $this->recalcularTotales($orden);
                     if ($huboUnidadesNuevas && in_array($orden->estado, ['listo', 'entregado'], true)) {
                         // Una unidad adicional vuelve a abrir trabajo sin tocar los estados
                         // de las unidades que Cocina/Parrilla ya finalizaron.
@@ -612,9 +775,62 @@ class OrdenController extends Controller
                         ]);
                     }
                 }
+                if ($request->has('items')) {
+                    app(\App\Services\OrdenDestinoService::class)->sincronizar($orden);
+                }
                 if ($esSolicitudCliente) $this->reservarSolicitudClienteEditada($orden);
 
                 $pagosTotales = PagoOrden::where('id_orden', $orden->id)->sum('monto_pagado');
+
+                if ($request->has('devolucion')) {
+                    $devolucion = $request->input('devolucion');
+                    $montoDevolucion = round((float) $devolucion['monto_pagado'], 2);
+                    $montoEntregado = round((float) $devolucion['monto_recibido'], 2);
+                    $montoDisponible = round((float) $pagosTotales - (float) $orden->total, 2);
+
+                    abort_if($montoDisponible <= 0, 422,
+                        'La orden actualizada no tiene un saldo disponible para devolver.');
+                    abort_if(abs($montoDevolucion - $montoDisponible) > 0.001, 422,
+                        'La devolución debe ser exactamente de '.$this->montoLegible($montoDisponible).'.');
+                    abort_if($montoEntregado + 0.001 < $montoDevolucion, 422,
+                        'El monto entregado no puede ser menor que la devolución.');
+                    abort_if($devolucion['metodo_pago'] === 'qr' && abs($montoEntregado - $montoDevolucion) > 0.001, 422,
+                        'Una devolución por QR debe realizarse por el monto exacto.');
+
+                    $cambioDevuelto = $devolucion['metodo_pago'] === 'efectivo'
+                        ? round(max(0, $montoEntregado - $montoDevolucion), 2)
+                        : 0;
+
+                    if ($devolucion['metodo_pago'] === 'efectivo') {
+                        $usuarioId = (int) auth('api')->id();
+                        $caja = $this->cajaAbiertaDelUsuario($usuarioId, true);
+                        abort_unless($caja, 422,
+                            'No tienes acceso a una caja abierta para devolver efectivo.');
+                        abort_if($this->efectivoDisponible($caja) < $montoDevolucion, 422,
+                            'La caja actual no dispone de efectivo suficiente para realizar la devolución de '.$this->montoLegible($montoDevolucion).'.');
+                        $cajaIdDevolucion = $caja->id;
+                    }
+
+                    $pagoOrigen = $this->pagoOrigenDeOrden($orden->id);
+                    PagoOrden::create([
+                        'id_orden' => $orden->id,
+                        'caja_id' => $cajaIdDevolucion,
+                        'user_id' => auth('api')->id(),
+                        'monto_recibido' => -$montoEntregado,
+                        'monto_pagado' => -$montoDevolucion,
+                        'cambio_devuelto' => -$cambioDevuelto,
+                        'metodo_pago' => $devolucion['metodo_pago'],
+                        'tipo_pago' => 'devolucion',
+                        'fecha_pago' => now(),
+                        'pago_origen_id' => $pagoOrigen?->id,
+                        'caja_origen_id' => $pagoOrigen?->caja_id,
+                    ]);
+                    $devolucionRegistrada = true;
+                    $pagosTotales = PagoOrden::where('id_orden', $orden->id)->sum('monto_pagado');
+                }
+
+                abort_if($pagosTotales > (float) $orden->total + 0.001, 422,
+                    'El nuevo total no puede quedar por debajo del monto ya pagado.');
                 $orden->estado_pago = $pagosTotales <= 0
                     ? 'pendiente'
                     : ($pagosTotales < (float) $orden->total ? 'parcial' : 'completado');
@@ -628,7 +844,14 @@ class OrdenController extends Controller
             });
 
             if ($ordenActualizada->esPreordenProgramada()) {
+                app(\App\Services\PreordenAsignacionService::class)->asegurarAsignacion($ordenActualizada->id);
+                $ordenActualizada->refresh();
                 $this->emitirEventoSeguro(new PreordenActualizadaEvent($ordenActualizada), 'preorden_actualizada', $ordenActualizada->id);
+                $this->emitirEventoSeguro(
+                    ServicioFichaActualizadaEvent::desdeOrden($ordenActualizada, 'preorden_programada'),
+                    'servicio_preorden_programada',
+                    $ordenActualizada->id
+                );
             } else {
                 $this->emitirEventoSeguro(
                     new OrdenCocinaActualizadaEvent($ordenActualizada, $historialIds),
@@ -636,9 +859,18 @@ class OrdenController extends Controller
                     $ordenActualizada->id
                 );
             }
+            if ($devolucionRegistrada) {
+                $this->emitirEventoSeguro(
+                    new CajaActualizadaEvent((int) ($cajaIdDevolucion ?? 0), 'devolucion_registrada'),
+                    'devolucion_registrada',
+                    $ordenActualizada->id
+                );
+            }
 
             return response()->json([
-                'message' => 'Orden actualizada exitosamente',
+                'message' => $devolucionRegistrada
+                    ? 'Orden actualizada y devolución registrada exitosamente'
+                    : 'Orden actualizada exitosamente',
                 'orden' => $ordenActualizada,
             ], 200);
         } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
@@ -724,13 +956,18 @@ class OrdenController extends Controller
                 foreach (OrdenDetalle::with(['producto', 'opciones.modificadorOpcion'])->where('orden_id', $orden->id)->get() as $detalle) {
                     $producto = Producto::lockForUpdate()->find($detalle->producto_id);
                     if ($producto && $producto->maneja_stock && $producto->stock !== null) {
-                        $producto->increment('stock', (int) $detalle->cantidad);
+                        CosteoProductoService::reponer($producto, (int) $detalle->cantidad, CosteoProductoService::costoInventario($detalle->costo_partes));
                         app(\App\Services\StockPreparadoService::class)->ajustarPorVenta($producto, -(int) $detalle->cantidad);
                         $stocksRepuestos[$producto->id] = (int) $producto->fresh()->stock;
                     }
+                    $opcionesDevueltas = [];
                     foreach ($detalle->opciones as $opcionDetalle) {
                         $opcion = ModificadorOpcion::lockForUpdate()->find($opcionDetalle->modificador_opcion_id);
-                        if ($opcion?->maneja_stock && $opcion->stock !== null) $opcion->increment('stock', (int) $detalle->cantidad);
+                        if ($opcion?->maneja_stock && $opcion->stock !== null) {
+                            $indice = $opcionesDevueltas[$opcion->id] ?? 0;
+                            CosteoProductoService::reponer($opcion, (int) $detalle->cantidad, CosteoProductoService::costoOpcion($detalle->costo_partes, $opcion->id, $indice));
+                            $opcionesDevueltas[$opcion->id] = $indice + 1;
+                        }
                     }
                 }
 
@@ -752,12 +989,20 @@ class OrdenController extends Controller
 
                 $historialIds = [];
                 $estadoAnterior = $orden->estado;
-                $orden->update([
+                $cancelacion = [
                     'estado' => 'cancelado',
                     // Una orden cancelada no debe reaparecer como deuda pendiente.
                     'estado_pago' => 'completado',
                     'version' => (int) $orden->version + 1,
-                ]);
+                ];
+                if ($orden->tipo_flujo === 'preorden') {
+                    $cancelacion += [
+                        'estado_preorden' => 'cancelada',
+                        'preorden_cancelada_en' => now(),
+                        'preorden_cancelada_por' => auth('api')->id(),
+                    ];
+                }
+                $orden->update($cancelacion);
                 $this->registrarCambio(
                     $orden, null, null, 'orden_cancelada', null, null,
                     ['estado' => $estadoAnterior, 'monto_pagado' => $pagado],
@@ -769,6 +1014,9 @@ class OrdenController extends Controller
             });
 
             $this->emitirEventoSeguro(new OrdenCocinaActualizadaEvent($ordenCancelada, $historialIds), 'orden_cancelada', $ordenCancelada->id);
+            if ($ordenCancelada->tipo_flujo === 'preorden') {
+                $this->emitirEventoSeguro(new PreordenActualizadaEvent($ordenCancelada, 'preorden_cancelada'), 'preorden_cancelada', $ordenCancelada->id);
+            }
             if ($cajaId) {
                 event(new CajaActualizadaEvent($cajaId, 'devolucion_orden'));
             }
@@ -824,6 +1072,12 @@ class OrdenController extends Controller
         return 'Bs '.number_format($monto, 2, ',', '.');
     }
 
+    public function corregirLlegadaPreorden(string $id, \App\Services\PreordenActivationService $activacion)
+    {
+        $orden = $activacion->corregirLlegada((int) $id, (int) auth('api')->id());
+        return response()->json(['message'=>'La preorden vuelve a esperar al cliente. Preparación y pagos conservados.','orden'=>$orden]);
+    }
+
     public function activarPreorden(string $id, \App\Services\PreordenActivationService $activacion)
     {
         try {
@@ -863,12 +1117,23 @@ class OrdenController extends Controller
         }
     }
 
-    private function sincronizarDetallesOrden(Orden $orden, array $items, ?int $usuarioId, array &$historialIds, bool $ajustarInventario = true): bool
+    private function sincronizarDetallesOrden(Orden $orden, array $items, ?int $usuarioId, array &$historialIds, bool $ajustarInventario = true, bool $mismoCliente = true): bool
     {
+        $detallesExistentes = $orden->detalles()
+            ->with(['producto', 'estacion', 'opciones.modificadorOpcion'])
+            ->lockForUpdate()
+            ->get()
+            ->keyBy('id');
+
         // El POS puede enviar una línea con cantidad mayor a uno. Internamente cada unidad
         // debe conservar su propio detalle para que su producción y entrega sean independientes.
-        $items = collect($items)->flatMap(function (array $item) {
+        $items = collect($items)->flatMap(function (array $item) use ($detallesExistentes) {
             $cantidad = max(1, (int) $item['cantidad']);
+            $original = $detallesExistentes->get($item['orden_detalle_id'] ?? null);
+            // Algunas órdenes anteriores guardaban varias unidades en el mismo detalle.
+            if ($original && (int) $original->cantidad === $cantidad && (int) $original->producto_id === (int) $item['producto_id']) {
+                return [$item];
+            }
 
             return collect(range(0, $cantidad - 1))->map(function (int $unidad) use ($item) {
                 $unidadItem = $item;
@@ -881,11 +1146,6 @@ class OrdenController extends Controller
             });
         })->values()->all();
 
-        $detallesExistentes = $orden->detalles()
-            ->with(['producto', 'estacion', 'opciones.modificadorOpcion'])
-            ->lockForUpdate()
-            ->get()
-            ->keyBy('id');
         $idsSolicitados = collect($items)
             ->pluck('orden_detalle_id')
             ->filter(fn ($id) => $id !== null)
@@ -902,8 +1162,8 @@ class OrdenController extends Controller
             ->filter(fn (OrdenDetalle $detalle) => !$idsSolicitados->contains((int) $detalle->id))
             ->each(function (OrdenDetalle $detalle) use ($orden, $usuarioId, &$historialIds, $ajustarInventario) {
                 if ($ajustarInventario) {
-                    $this->ajustarStock($detalle->producto, -(int) $detalle->cantidad);
-                    $this->ajustarStockOpcionesPorIds($detalle->opciones->pluck('modificador_opcion_id')->all(), -1);
+                    $this->ajustarStock($detalle->producto, -(int) $detalle->cantidad, CosteoProductoService::costoInventario($detalle->costo_partes));
+                    $this->ajustarStockOpcionesPorIds($detalle->opciones->pluck('modificador_opcion_id')->all(), -(int) $detalle->cantidad, $detalle->costo_partes);
                 }
                 $this->registrarCambio(
                     $orden, $detalle, $detalle->producto, 'detalle_eliminado', (int) $detalle->cantidad,
@@ -921,6 +1181,9 @@ class OrdenController extends Controller
             $productoNuevo = Producto::with(['estacion', 'opciones.modificador', 'configuracionesModificador', 'combinaciones.opciones'])->lockForUpdate()->findOrFail($item['producto_id']);
             $combinacion = $this->resolverCombinacion($productoNuevo, $item['modificadores'] ?? [], $item['combinacion_id'] ?? null);
             $existente = $detalleId ? $detallesExistentes->get($detalleId) : null;
+            $detalleParaDescuento = $ajustarInventario && $mismoCliente && $existente?->producto_id === $productoNuevo->id
+                ? $existente : null;
+            $descuento = $this->resolverDescuentoProducto($orden->cliente_id, $productoNuevo, $item, $detalleParaDescuento);
             if (!$existente || $existente->producto_id !== $productoNuevo->id) {
                 $this->validarPrecioDisponible($productoNuevo, $item);
                 $this->asegurarEstacionActiva($productoNuevo);
@@ -945,10 +1208,10 @@ class OrdenController extends Controller
                 if (!$ajustarInventario) {
                     // Las solicitudes todavía no descontaron existencias; se reservan al terminar la edición.
                 } elseif ($detalle->producto_id !== $productoNuevo->id) {
-                    $this->ajustarStock($productoAnterior, -(int) $detalle->cantidad);
+                    $this->ajustarStock($productoAnterior, -(int) $detalle->cantidad, CosteoProductoService::costoInventario($detalle->costo_partes));
                     $this->ajustarStock($productoNuevo, $cantidadNueva);
                 } else {
-                    $this->ajustarStock($productoNuevo, $cantidadNueva - (int) $detalle->cantidad);
+                    $this->ajustarStock($productoNuevo, $cantidadNueva - (int) $detalle->cantidad, CosteoProductoService::costoInventario($detalle->costo_partes));
                 }
 
                 $cambioCantidad = (int) $detalle->cantidad !== $cantidadNueva;
@@ -957,10 +1220,27 @@ class OrdenController extends Controller
                     || $detalle->producto_combinacion_id !== $combinacion?->id
                     || ($detalle->combinacion_nombre ?? null) !== ($combinacion?->nombre ?? null)
                     || (float) $detalle->precio_unitario !== (float) $item['precio_unitario']
+                    || ($detalle->descuento_tipo ?? null) !== $descuento['tipo']
+                    || (float) ($detalle->descuento_valor ?? 0) !== (float) ($descuento['valor'] ?? 0)
+                    || (float) ($detalle->descuento_unitario ?? 0) !== (float) $descuento['monto']
                     || ($detalle->nota ?? null) !== ($item['nota'] ?? null)
-                    || ($detalle->destino_entrega ?? 'mesa') !== ($item['destino_entrega'] ?? ($orden->tipo_orden === 'dine-in' ? 'mesa' : 'llevar'));
+                    || ($detalle->destino_entrega ?? 'mesa') !== ($item['destino_entrega'] ?? match ($orden->tipo_orden) {
+                        'delivery' => 'delivery',
+                        'to-go' => 'llevar',
+                        default => 'mesa',
+                    });
 
+                $opcionesCambiaron = $this->opcionesCambian($detalle, $item['modificadores'] ?? []);
+                $idsOpciones = array_column($item['modificadores'] ?? [], 'modificador_opcion_id');
+                $partesAnteriores = $detalle->costo_partes;
+                $costo = [];
+                if ($ajustarInventario && $detalle->producto_id !== $productoNuevo->id) {
+                    $costo = CosteoProductoService::captura($productoNuevo, $idsOpciones) ?: ['costo_unitario' => null, 'costo_partes' => null];
+                } elseif ($ajustarInventario && $opcionesCambiaron && ($detalle->costo_partes['metodo'] ?? null) === 'opciones') {
+                    $costo = CosteoProductoService::captura($productoNuevo, $idsOpciones, original: $detalle->costo_partes);
+                }
                 $detalle->fill([
+                    ...$costo,
                     'producto_id' => $productoNuevo->id,
                     'producto_combinacion_id' => $combinacion?->id,
                     'combinacion_nombre' => $combinacion?->nombre,
@@ -971,10 +1251,15 @@ class OrdenController extends Controller
                         : $detalle->estacion_id,
                     'cantidad' => $cantidadNueva,
                     'precio_unitario' => $item['precio_unitario'],
+                    'descuento_tipo' => $descuento['tipo'],
+                    'descuento_valor' => $descuento['valor'],
+                    'descuento_unitario' => $descuento['monto'],
                     'nota' => $item['nota'] ?? null,
-                    'destino_entrega' => $orden->tipo_orden === 'dine-in'
-                        ? ($item['destino_entrega'] ?? 'mesa')
-                        : 'llevar',
+                    'destino_entrega' => $item['destino_entrega'] ?? match ($orden->tipo_orden) {
+                        'delivery' => 'delivery',
+                        'to-go' => 'llevar',
+                        default => 'mesa',
+                    },
                 ]);
                 if ($cantidadNueva > (int) $datosAnterior['cantidad'] || $detalle->producto_id !== $datosAnterior['producto_id']) {
                     $detalle->estado_cocina = 'pendiente';
@@ -982,11 +1267,14 @@ class OrdenController extends Controller
                 }
                 $detalle->save();
 
-                $opcionesCambiaron = $this->opcionesCambian($detalle, $item['modificadores'] ?? []);
+                $usaCosteoPorOpciones = ($partesAnteriores['metodo'] ?? null) === 'opciones';
+                if ($ajustarInventario && $usaCosteoPorOpciones && ($opcionesCambiaron || $cambioCantidad)) {
+                    $this->ajustarOpcionesCosteadas($detalle, $idsOpciones, (int) $datosAnterior['cantidad'], $partesAnteriores);
+                }
                 if ($opcionesCambiaron) {
-                    if ($ajustarInventario) {
+                    if ($ajustarInventario && !$usaCosteoPorOpciones) {
                         $this->ajustarStockOpcionesPorIds($detalle->opciones->pluck('modificador_opcion_id')->all(), -1);
-                        $this->ajustarStockOpcionesPorIds(collect($item['modificadores'] ?? [])->pluck('modificador_opcion_id')->all(), 1);
+                        $this->ajustarStockOpcionesPorIds($idsOpciones, 1);
                     }
                     $detalle->opciones()->delete();
                     $this->crearOpcionesDetalle($detalle, $item['modificadores'] ?? []);
@@ -1014,6 +1302,7 @@ class OrdenController extends Controller
                 $this->ajustarStockOpcionesPorIds(collect($item['modificadores'] ?? [])->pluck('modificador_opcion_id')->all(), 1);
             }
             $detalle = OrdenDetalle::create([
+                ...($ajustarInventario ? CosteoProductoService::captura($productoNuevo, array_column($item['modificadores'] ?? [], 'modificador_opcion_id')) : []),
                 'orden_id' => $orden->id,
                 'producto_id' => $productoNuevo->id,
                 'producto_combinacion_id' => $combinacion?->id,
@@ -1021,10 +1310,15 @@ class OrdenController extends Controller
                 'estacion_id' => $productoNuevo->estacion_id,
                 'cantidad' => $cantidadNueva,
                 'precio_unitario' => $item['precio_unitario'],
+                'descuento_tipo' => $descuento['tipo'],
+                'descuento_valor' => $descuento['valor'],
+                'descuento_unitario' => $descuento['monto'],
                 'nota' => $item['nota'] ?? null,
-                'destino_entrega' => $orden->tipo_orden === 'dine-in'
-                    ? ($item['destino_entrega'] ?? 'mesa')
-                    : 'llevar',
+                'destino_entrega' => $item['destino_entrega'] ?? match ($orden->tipo_orden) {
+                    'delivery' => 'delivery',
+                    'to-go' => 'llevar',
+                    default => 'mesa',
+                },
             ]);
             $this->crearOpcionesDetalle($detalle, $item['modificadores'] ?? []);
             // OrdenDetalle sincroniza su estación principal al guardarse. Esta segunda
@@ -1049,7 +1343,64 @@ class OrdenController extends Controller
         return $huboUnidadesNuevas;
     }
 
-    private function ajustarStock(?Producto $producto, int $diferenciaCantidad): void
+    private function resolverDescuentoProducto(?int $clienteId, Producto $producto, array $item, ?OrdenDetalle $detalle = null): array
+    {
+        if ($detalle) {
+            $tipo = $detalle->descuento_tipo;
+            $valor = $detalle->descuento_valor !== null ? (float) $detalle->descuento_valor : null;
+            $tipoEnviado = array_key_exists('descuento_tipo', $item) ? $item['descuento_tipo'] : $tipo;
+            $valorEnviado = array_key_exists('descuento_valor', $item) ? $item['descuento_valor'] : $valor;
+            if ($tipoEnviado === $tipo && ($valorEnviado === null ? null : (float) $valorEnviado) === $valor) {
+                return ['tipo' => $tipo, 'valor' => $valor, 'monto' => (float) $detalle->descuento_unitario];
+            }
+        }
+
+        $configuracion = $clienteId
+            ? ClienteProductoDescuento::where('cliente_id', $clienteId)
+                ->where('producto_id', $producto->id)->where('activo', true)->first()
+            : null;
+
+        $solicitaEdicion = array_key_exists('descuento_tipo', $item) || array_key_exists('descuento_valor', $item);
+        if (!$configuracion) {
+            if ($solicitaEdicion && ($item['descuento_tipo'] ?? null) !== null) {
+                throw new \RuntimeException('Este cliente no tiene descuento habilitado para '.$producto->nombre.'.');
+            }
+            return ['tipo' => null, 'valor' => null, 'monto' => 0.0];
+        }
+
+        $tipo = $item['descuento_tipo'] ?? $configuracion->tipo;
+        $valor = round((float) ($item['descuento_valor'] ?? $configuracion->valor), 2);
+        if ($tipo === 'porcentaje' && $valor > 100) {
+            throw new \RuntimeException('El descuento de '.$producto->nombre.' no puede superar el 100%.');
+        }
+
+        // En una orden existente se conserva el precio al que se vendió el producto.
+        // El descuento debe calcularse sobre ese precio, no sobre el precio actual del catálogo.
+        $precio = round((float) ($item['precio_unitario'] ?? $producto->precio), 2);
+        if ($tipo === 'monto' && $valor > $precio) {
+            throw new \RuntimeException('El descuento de '.$producto->nombre.' no puede superar su precio de venta.');
+        }
+        $monto = $tipo === 'porcentaje' ? round($precio * $valor / 100, 2) : $valor;
+        return ['tipo' => $tipo, 'valor' => $valor, 'monto' => round($monto, 2)];
+    }
+
+    private function recalcularTotales(Orden $orden): void
+    {
+        $detalles = $orden->detalles()->with('opciones')->get();
+        $subtotal = $detalles->sum(fn (OrdenDetalle $detalle) =>
+            ((float) $detalle->precio_unitario + (float) $detalle->opciones->sum('precio_extra')) * (int) $detalle->cantidad
+        );
+        $descuento = $detalles->sum(fn (OrdenDetalle $detalle) =>
+            (float) ($detalle->descuento_unitario ?? 0) * (int) $detalle->cantidad
+        );
+        $orden->update([
+            'subtotal' => round($subtotal, 2),
+            'descuento' => round($descuento, 2),
+            'total' => max(0, round($subtotal - $descuento, 2)),
+        ]);
+    }
+
+    private function ajustarStock(?Producto $producto, int $diferenciaCantidad, ?float $costoDevuelto = null): void
     {
         if (!$producto || !$producto->maneja_stock || $producto->stock === null || $diferenciaCantidad === 0) {
             return;
@@ -1060,8 +1411,12 @@ class OrdenController extends Controller
             throw new \RuntimeException('No hay suficiente stock para el producto ' . $producto->nombre . '.');
         }
 
-        $producto->stock = (int) $producto->stock - $diferenciaCantidad;
-        $producto->save();
+        if ($diferenciaCantidad < 0) {
+            CosteoProductoService::reponer($producto, -$diferenciaCantidad, $costoDevuelto);
+        } else {
+            $producto->stock -= $diferenciaCantidad;
+            $producto->save();
+        }
         app(\App\Services\StockPreparadoService::class)->ajustarPorVenta($producto, $diferenciaCantidad);
     }
 
@@ -1107,7 +1462,7 @@ class OrdenController extends Controller
     }
 
     /** $diferencia positiva descuenta; negativa devuelve al inventario compartido. */
-    private function ajustarStockOpcionesPorIds(array $opcionIds, int $diferencia): void
+    private function ajustarStockOpcionesPorIds(array $opcionIds, int $diferencia, ?array $partes = null): void
     {
         if ($diferencia === 0 || empty($opcionIds)) return;
         foreach (collect($opcionIds)->countBy() as $opcionId => $cantidad) {
@@ -1116,8 +1471,39 @@ class OrdenController extends Controller
                 if ($diferencia > 0 && $opcion->stock < $cantidad * $diferencia) {
                     throw new \RuntimeException('No hay suficientes unidades de ' . $opcion->nombre . '.');
                 }
-                $opcion->stock -= $cantidad * $diferencia;
-                $opcion->save();
+                if ($diferencia < 0 && ($partes['metodo'] ?? null) === 'opciones') {
+                    for ($i = 0; $i < $cantidad; $i++) {
+                        CosteoProductoService::reponer($opcion, -$diferencia, CosteoProductoService::costoOpcion($partes, (int) $opcionId, $i));
+                    }
+                } else {
+                    $opcion->stock -= $cantidad * $diferencia;
+                    $opcion->save();
+                }
+            }
+        }
+    }
+
+    private function ajustarOpcionesCosteadas(OrdenDetalle $detalle, array $nuevas, int $cantidadAnterior, array $partes): void
+    {
+        $anteriores = $detalle->opciones->pluck('modificador_opcion_id')->countBy();
+        $siguientes = collect($nuevas)->countBy();
+        $ids = $anteriores->keys()->merge($siguientes->keys())->unique()->sort();
+        foreach ($ids as $id) {
+            $antes = $anteriores->get($id, 0);
+            $despues = $siguientes->get($id, 0);
+            $diferencia = $despues * $detalle->cantidad - $antes * $cantidadAnterior;
+            if ($diferencia === 0) continue;
+            if ($diferencia > 0) {
+                $this->ajustarStockOpcionesPorIds([$id], $diferencia);
+                continue;
+            }
+            $opcion = ModificadorOpcion::lockForUpdate()->findOrFail($id);
+            if (!$opcion->maneja_stock || $opcion->stock === null) continue;
+            $pendientes = -$diferencia;
+            for ($i = $antes - 1; $i >= 0 && $pendientes > 0; $i--) {
+                $cantidad = min($cantidadAnterior, $pendientes);
+                CosteoProductoService::reponer($opcion, $cantidad, CosteoProductoService::costoOpcion($partes, (int) $id, $i));
+                $pendientes -= $cantidad;
             }
         }
     }
@@ -1190,6 +1576,7 @@ class OrdenController extends Controller
             'cantidad' => (int) $detalle->cantidad,
             'precio_unitario' => (float) $detalle->precio_unitario,
             'nota' => $detalle->nota,
+            'destino_entrega' => $detalle->destino_entrega,
             'modificadores' => $detalle->opciones
                 ->map(fn ($opcion) => $opcion->modificadorOpcion?->nombre)
                 ->filter()
@@ -1277,6 +1664,11 @@ class OrdenController extends Controller
     {
         if (!$this->esMesero()) return;
         if ($this->esEdicionActivaDesdeServicio($orden)) return;
+        // El modal de Servicio reúne las preórdenes programadas de todo el equipo.
+        if (request()->hasHeader('X-Service-Request')
+            && $orden->tipo_flujo === 'preorden'
+            && $orden->estado_preorden === 'programada'
+            && !in_array($orden->estado, ['cancelado', 'entregado'], true)) return;
         if ($orden->origen_registro === 'cliente' && in_array($orden->estado_solicitud, ['pendiente', 'vencida'], true)) return;
         abort_unless(
             $orden->tipo_flujo === 'preorden'
@@ -1313,10 +1705,9 @@ class OrdenController extends Controller
             }
 
             foreach ($orden->detalles as $detalle) {
-                $producto = \App\Models\Producto::find($detalle->producto_id);
+                $producto = Producto::lockForUpdate()->find($detalle->producto_id);
                 if ($producto && $producto->maneja_stock && $producto->stock !== null) {
-                    $producto->stock = (int) $producto->stock + (int) $detalle->cantidad;
-                    $producto->save();
+                    CosteoProductoService::reponer($producto, (int) $detalle->cantidad, CosteoProductoService::costoInventario($detalle->costo_partes));
                     app(\App\Services\StockPreparadoService::class)->ajustarPorVenta($producto, -(int) $detalle->cantidad);
                 }
             }

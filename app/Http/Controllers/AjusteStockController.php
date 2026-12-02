@@ -3,11 +3,13 @@
 namespace App\Http\Controllers;
 
 use App\Events\StockActualizadoEvent;
+use App\Events\StockPreparadoActualizadoEvent;
 use App\Models\AjusteStock;
 use App\Models\Producto;
 use App\Models\ModificadorOpcion;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\Rule;
 
 class AjusteStockController extends Controller
@@ -19,7 +21,10 @@ class AjusteStockController extends Controller
                 'modificadorOpcion:id,nombre',
                 'usuario:id,name,username',
             ])->latest()->get();
-        $ajustes->each(fn ($ajuste) => $ajuste->elemento_nombre = $ajuste->producto?->nombre ?? $ajuste->modificadorOpcion?->nombre);
+        $ajustes->each(function (AjusteStock $ajuste) {
+            $ajuste->elemento_nombre = ($ajuste->producto?->nombre ?? $ajuste->modificadorOpcion?->nombre) . ($ajuste->campo_stock === 'stock_preparado' ? ' · Pescados ya cortados' : '');
+            $ajuste->es_compra_costeada = $ajuste->costo_compra_unitario !== null;
+        });
         return response()->json(['ajustes' => $ajustes]);
     }
 
@@ -31,10 +36,16 @@ class AjusteStockController extends Controller
             'tipo' => ['required', Rule::in(['ENTRADA', 'SALIDA', 'CORRECCION'])],
             'cantidad' => 'required|integer|min:0',
             'motivo' => 'nullable|string|max:255',
+            'campo_stock' => 'sometimes|in:stock,stock_preparado',
+            'stock_preparado_final' => 'sometimes|required|integer|min:0|max:2147483647',
+            'stock_preparado_esperado' => 'required_with:stock_preparado_final|integer|min:0',
         ]);
 
         $rol = mb_strtolower(trim($request->user('api')?->role?->nombre ?? ''));
         $esAdministrador = in_array($rol, ['admin', 'administrador', 'gerente'], true);
+        abort_if(array_key_exists('stock_preparado_final', $data) && !$esAdministrador, 403, 'Solo administración puede corregir pescados cortados.');
+        abort_if(($data['campo_stock'] ?? 'stock') === 'stock_preparado' && !$esAdministrador, 403, 'Solo administración puede corregir pescados cortados.');
+        abort_if(($data['campo_stock'] ?? 'stock') === 'stock_preparado' && $data['tipo'] !== 'CORRECCION', 422, 'Para pescados cortados indique la cantidad final contada.');
         abort_if(!$esAdministrador && $data['tipo'] !== 'ENTRADA', 403, 'El cajero solo puede registrar entradas de stock desde POS.');
 
         return DB::transaction(function () use ($data) {
@@ -50,22 +61,34 @@ class AjusteStockController extends Controller
                 : ModificadorOpcion::whereKey($data['modificador_opcion_id'])->lockForUpdate()->firstOrFail();
 
             if (!$inventariable->maneja_stock || $inventariable->stock === null) return response()->json(['message' => 'El elemento no tiene gestión de stock activa.'], 422);
-            $anterior = (int) $inventariable->stock;
-            $final = match ($data['tipo']) {
-                'ENTRADA' => $anterior + (int) $data['cantidad'],
-                'SALIDA' => $anterior - (int) $data['cantidad'],
-                'CORRECCION' => (int) $data['cantidad'],
-            };
+            $campo = $data['campo_stock'] ?? 'stock';
+            $conPreparado = array_key_exists('stock_preparado_final', $data);
+            if ($conPreparado && ($campo !== 'stock' || !($inventariable instanceof Producto) || !$inventariable->maneja_stock_preparado)) return response()->json(['message' => 'Este producto no admite el ajuste conjunto de pescados cortados.'], 422);
+            $preparadoAnterior = (int) ($inventariable->stock_preparado ?? 0);
+            if ($conPreparado && $preparadoAnterior !== (int) $data['stock_preparado_esperado']) return response()->json(['message' => 'La cantidad cortada cambió mientras editabas. Recarga el inventario y vuelve a revisar.'], 409);
+            $preparadoFinal = $conPreparado ? (int) $data['stock_preparado_final'] : $preparadoAnterior;
+            if ($campo === 'stock_preparado' && (!($inventariable instanceof Producto) || !$inventariable->maneja_stock_preparado)) return response()->json(['message' => 'El producto no controla pescados cortados.'], 422);
+            $anterior = (int) $inventariable->{$campo};
+            $final = $this->stockFinal($data['tipo'], $anterior, (int) $data['cantidad']);
 
             if ($final < 0) {
                 return response()->json(['message' => 'La salida no puede dejar el stock por debajo de cero.'], 422);
             }
 
-            $inventariable->update(['stock' => $final]);
+            if ($inventariable instanceof Producto && $inventariable->maneja_stock_preparado && ($campo === 'stock_preparado' ? $final > (int) $inventariable->stock : $final < $preparadoFinal)) return response()->json(['message' => 'Los pescados cortados no pueden superar el stock total final.'], 422);
+            $inventariable->update([$campo => $final, ...($conPreparado ? ['stock_preparado' => $preparadoFinal] : [])]);
+            if ($conPreparado && $preparadoAnterior !== $preparadoFinal) {
+                AjusteStock::create([
+                    'producto_id' => $inventariable->id, 'campo_stock' => 'stock_preparado', 'tipo' => 'CORRECCION',
+                    'cantidad' => $preparadoFinal, 'stock_anterior' => $preparadoAnterior, 'stock_final' => $preparadoFinal,
+                    'motivo' => trim($data['motivo'] ?? '') ?: 'Conteo de pescados ya cortados junto al stock total', 'usuario_id' => auth('api')->id(),
+                ]);
+            }
             $ajuste = AjusteStock::create([
                 'producto_id' => $data['producto_id'] ?? null,
                 'modificador_opcion_id' => $data['modificador_opcion_id'] ?? null,
                 'tipo' => $data['tipo'],
+                'campo_stock' => $campo,
                 'cantidad' => $data['cantidad'],
                 'stock_anterior' => $anterior,
                 'stock_final' => $final,
@@ -73,7 +96,9 @@ class AjusteStockController extends Controller
                 'usuario_id' => auth('api')->id(),
             ])->load(['producto:id,nombre', 'modificadorOpcion:id,nombre', 'usuario:id,name,username']);
 
-            if (!empty($data['producto_id'])) StockActualizadoEvent::dispatch($inventariable->id, $final);
+            if ($campo === 'stock_preparado') \App\Events\StockPreparadoActualizadoEvent::dispatch($inventariable->id);
+            elseif (!empty($data['producto_id'])) StockActualizadoEvent::dispatch($inventariable->id, $final);
+            if ($conPreparado) \App\Events\StockPreparadoActualizadoEvent::dispatch($inventariable->id);
 
             return response()->json([
                 'message' => 'Ajuste de stock registrado correctamente.',
@@ -81,6 +106,104 @@ class AjusteStockController extends Controller
                 'inventariable' => $inventariable->fresh(),
             ], 201);
         });
+    }
+
+    public function storeBulk(Request $request)
+    {
+        $data = $request->validate([
+            'tipo' => ['required', Rule::in(['ENTRADA', 'SALIDA', 'CORRECCION'])],
+            'motivo' => 'nullable|string|max:255',
+            'items' => 'required|array|min:1|max:500',
+            'items.*.elemento' => 'required|in:producto,opcion',
+            'items.*.id' => 'required|integer|min:1',
+            'items.*.cantidad' => 'required_without:items.*.cantidad_preparada|integer|min:'.($request->input('tipo') === 'CORRECCION' ? 0 : 1).'|max:2147483647',
+            'items.*.cantidad_preparada' => 'sometimes|required|integer|min:'.($request->input('tipo') === 'CORRECCION' ? 0 : 1).'|max:2147483647',
+            'items.*.stock_preparado_esperado' => 'required_with:items.*.cantidad_preparada|integer|min:0|max:2147483647',
+            'items.*.stock_esperado' => 'required|integer|min:-2147483648|max:2147483647',
+        ]);
+
+        $items = collect($data['items']);
+        abort_if($items->duplicates(fn ($item) => $item['elemento'].':'.(int) $item['id'])->isNotEmpty(), 422, 'Hay elementos repetidos en el lote.');
+        $tipo = $data['tipo'];
+        $motivo = trim($data['motivo'] ?? '') ?: 'Ajuste masivo de stock';
+        $usuarioId = $request->user('api')->id;
+
+        $movimientos = DB::transaction(function () use ($items, $tipo, $motivo, $usuarioId) {
+            $productos = Producto::whereIn('id', $items->where('elemento', 'producto')->pluck('id'))
+                ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+            $opciones = ModificadorOpcion::whereIn('id', $items->where('elemento', 'opcion')->pluck('id'))
+                ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+            $movimientos = [];
+
+            foreach ($items as $item) {
+                $esProducto = $item['elemento'] === 'producto';
+                $elemento = ($esProducto ? $productos : $opciones)->get($item['id']);
+                abort_if(!$elemento || !$elemento->maneja_stock || $elemento->stock === null, 422,
+                    'Un elemento del lote ya no existe o dejó de controlar stock. Recarga las existencias.');
+                $anterior = (int) $elemento->stock;
+                abort_if($anterior !== (int) $item['stock_esperado'], 409,
+                    "El stock de «{$elemento->nombre}» cambió. Recarga las existencias y revisa el lote.");
+
+                $conPreparado = isset($item['cantidad_preparada']);
+                $controlaPreparado = $esProducto && $elemento->maneja_stock_preparado;
+                abort_if($conPreparado && !$controlaPreparado, 422, "«{$elemento->nombre}» no controla pescados cortados.");
+                $preparadoAnterior = $controlaPreparado ? (int) $elemento->stock_preparado : 0;
+                abort_if($conPreparado && $preparadoAnterior !== (int) $item['stock_preparado_esperado'], 409,
+                    "El stock de pescados cortados de «{$elemento->nombre}» cambió. Recarga las existencias y revisa el lote.");
+
+                $final = isset($item['cantidad']) ? $this->stockFinal($tipo, $anterior, (int) $item['cantidad']) : $anterior;
+                $preparadoFinal = $conPreparado ? $this->stockFinal($tipo, $preparadoAnterior, (int) $item['cantidad_preparada']) : $preparadoAnterior;
+                abort_if($final < 0 || $final > 2147483647, 422, "El stock final de «{$elemento->nombre}» está fuera del rango permitido.");
+                abort_if($conPreparado && $preparadoFinal < 0, 422, "El stock de pescados cortados de «{$elemento->nombre}» no puede ser negativo.");
+                abort_if($controlaPreparado && $final < $preparadoFinal,
+                    422, "El stock final de «{$elemento->nombre}» no puede quedar por debajo de los pescados ya cortados.");
+                $cambios = [];
+                foreach ([
+                    'stock' => [$anterior, $final, $item['cantidad'] ?? null],
+                    'stock_preparado' => [$preparadoAnterior, $preparadoFinal, $item['cantidad_preparada'] ?? null],
+                ] as $campo => [$valorAnterior, $valorFinal, $cantidad]) {
+                    if ($valorAnterior === $valorFinal) continue;
+                    $cambios[$campo] = $valorFinal;
+                    $movimientos[] = AjusteStock::create([
+                        'producto_id' => $esProducto ? $elemento->id : null,
+                        'modificador_opcion_id' => $esProducto ? null : $elemento->id,
+                        'tipo' => $tipo,
+                        'campo_stock' => $campo,
+                        'cantidad' => $cantidad,
+                        'stock_anterior' => $valorAnterior,
+                        'stock_final' => $valorFinal,
+                        'motivo' => $motivo,
+                        'usuario_id' => $usuarioId,
+                    ]);
+                }
+                if ($cambios) $elemento->updateQuietly($cambios);
+            }
+
+            return $movimientos;
+        }, 3);
+
+        foreach ($movimientos as $movimiento) {
+            try {
+                if ($movimiento->campo_stock === 'stock_preparado') {
+                    StockPreparadoActualizadoEvent::dispatch($movimiento->producto_id);
+                } else {
+                    StockActualizadoEvent::dispatch($movimiento->producto_id, $movimiento->stock_final, $movimiento->modificador_opcion_id);
+                }
+            } catch (\Throwable $error) {
+                Log::warning('No se pudo notificar un ajuste masivo de stock.', ['ajuste_id' => $movimiento->id, 'error' => $error->getMessage()]);
+            }
+        }
+
+        return response()->json(['ajustados' => count($movimientos)], 201);
+    }
+
+    private function stockFinal(string $tipo, int $anterior, int $cantidad): int
+    {
+        return match ($tipo) {
+            'ENTRADA' => $anterior + $cantidad,
+            'SALIDA' => $anterior - $cantidad,
+            'CORRECCION' => $cantidad,
+        };
     }
 
     public function storeBatch(Request $request)
@@ -144,6 +267,7 @@ class AjusteStockController extends Controller
     {
         return DB::transaction(function () use ($ajuste) {
             $ajuste = AjusteStock::whereKey($ajuste->id)->lockForUpdate()->firstOrFail();
+            abort_if($ajuste->costo_compra_unitario !== null, 422, 'Esta entrada pertenece a una compra con costo. Corrige el stock y su costo desde Administración.');
             if ($ajuste->revertido_por_ajuste_id) {
                 return response()->json(['message' => 'Este ajuste ya fue revertido.'], 422);
             }
@@ -156,17 +280,21 @@ class AjusteStockController extends Controller
             $inventariable = $ajuste->producto_id
                 ? Producto::whereKey($ajuste->producto_id)->lockForUpdate()->firstOrFail()
                 : ModificadorOpcion::whereKey($ajuste->modificador_opcion_id)->lockForUpdate()->firstOrFail();
-            $anterior = (int) $inventariable->stock;
+            $campo = $ajuste->campo_stock ?? 'stock';
+            if ($campo === 'stock_preparado' && (!($inventariable instanceof Producto) || !$inventariable->maneja_stock_preparado)) return response()->json(['message' => 'El producto ya no controla pescados cortados.'], 422);
+            $anterior = (int) $inventariable->{$campo};
             $final = $anterior - $diferencia;
             if ($final < 0) {
                 return response()->json(['message' => 'No se puede revertir porque el stock actual no es suficiente.'], 422);
             }
 
             $tipo = $diferencia > 0 ? 'SALIDA' : 'ENTRADA';
+            if ($inventariable instanceof Producto && $inventariable->maneja_stock_preparado && ($campo === 'stock_preparado' ? $final > (int) $inventariable->stock : $final < (int) $inventariable->stock_preparado)) return response()->json(['message' => 'No se puede revertir: los pescados cortados superarían el stock total.'], 422);
             $reversion = AjusteStock::create([
                 'producto_id' => $ajuste->producto_id,
                 'modificador_opcion_id' => $ajuste->modificador_opcion_id,
                 'tipo' => $tipo,
+                'campo_stock' => $campo,
                 'cantidad' => abs($diferencia),
                 'stock_anterior' => $anterior,
                 'stock_final' => $final,
@@ -174,9 +302,10 @@ class AjusteStockController extends Controller
                 'usuario_id' => auth('api')->id(),
             ]);
 
-            $inventariable->update(['stock' => $final]);
+            $inventariable->update([$campo => $final]);
             $ajuste->update(['revertido_por_ajuste_id' => $reversion->id]);
-            if ($ajuste->producto_id) StockActualizadoEvent::dispatch($inventariable->id, $final);
+            if ($campo === 'stock_preparado') \App\Events\StockPreparadoActualizadoEvent::dispatch($inventariable->id);
+            elseif ($ajuste->producto_id) StockActualizadoEvent::dispatch($inventariable->id, $final);
 
             return response()->json([
                 'message' => 'Ajuste revertido correctamente.',

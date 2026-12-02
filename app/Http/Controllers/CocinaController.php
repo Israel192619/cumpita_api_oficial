@@ -9,6 +9,7 @@ use App\Models\OrdenDetalle;
 use App\Models\OrdenDetalleEstacion;
 use App\Models\Producto;
 use App\Services\KdsEstacionService;
+use App\Services\ConfiguracionService;
 use App\Services\KdsAsignacionService;
 use App\Services\PreordenActivationService;
 use Illuminate\Http\Request;
@@ -52,7 +53,7 @@ class CocinaController extends Controller
                 'detalles.estacion', 'detalles.estadosEstacion.estacion:id,nombre,codigo',
                 'detalles.combinacion.opciones.modificador:id,nombre,estacion_id,color_fondo',
                 'detalles.opciones.modificadorOpcion.modificador:id,nombre,estacion_id,color_fondo',
-            ])->where('tipo_flujo', 'preorden')->where('estado_preorden', 'programada')->whereIn('tipo_orden', $tiposPreordenVentana)->where(fn ($q) => $q->whereNull('estado_solicitud')->orWhere('estado_solicitud', 'aceptada'))
+            ])->where('tipo_flujo', 'preorden')->where('estado_preorden', 'programada')->where('estado', '!=', 'cancelado')->whereIn('tipo_orden', $tiposPreordenVentana)->where(fn ($q) => $q->whereNull('estado_solicitud')->orWhere('estado_solicitud', 'aceptada'))
                 ->whereDate('fecha_programada', $fecha)
                 // Si Caja o Servicio aún no la activó y la hora ya pasó, ambas
                 // estaciones deben seguir viéndola: no debe desaparecer.
@@ -126,7 +127,7 @@ class CocinaController extends Controller
             'cliente', 'mesa:id,numero', 'mesero:id,name', 'detalles.producto.categoria', 'detalles.estacion',
             'detalles.combinacion.opciones.modificador:id,nombre,estacion_id,color_fondo',
             'detalles.opciones.modificadorOpcion.modificador:id,nombre,estacion_id,color_fondo',
-        ])->where('tipo_flujo', 'preorden')->where('estado_preorden', 'programada')->where(fn ($q) => $q->whereNull('estado_solicitud')->orWhere('estado_solicitud', 'aceptada'))
+        ])->where('tipo_flujo', 'preorden')->where('estado_preorden', 'programada')->where('estado', '!=', 'cancelado')->where(fn ($q) => $q->whereNull('estado_solicitud')->orWhere('estado_solicitud', 'aceptada'))
             ->whereDate('fecha_programada', $fecha)
             ->whereNotIn('id', $preordenesTempranas->pluck('id'))
             ->orderBy('fecha_programada')->get()
@@ -141,6 +142,7 @@ class CocinaController extends Controller
             'preordenes_programadas' => $preordenes,
             'estacion' => $estacion->only(['id', 'nombre', 'codigo']),
             'estaciones_disponibles' => $this->estacionesDisponibles(),
+            'voz_parrilla_habilitada' => $estacion->codigo === 'PARRILLA' && app(ConfiguracionService::class)->vozParrillaHabilitada(),
             'stock_preparado' => $estacion->codigo === 'PARRILLA' ? $this->stockPreparadoParrilla($estacion->id) : [],
         ]);
     }
@@ -235,12 +237,25 @@ class CocinaController extends Controller
             'ids.*' => ['required', 'integer', 'distinct', 'exists:orden_detalles,id'],
             'estacion_id' => ['required', 'integer', 'exists:estaciones_trabajo,id'],
             'estado_cocina' => ['required', 'in:pendiente,servido'],
+            'confirmacion_voz' => ['sometimes', 'required', 'array:orden_id,version'],
+            'confirmacion_voz.orden_id' => ['required_with:confirmacion_voz', 'integer', 'min:1'],
+            'confirmacion_voz.version' => ['required_with:confirmacion_voz', 'integer', 'min:1'],
         ]);
         $estacion = $this->resolverEstacion($request, (int) $data['estacion_id']);
+        $voz = $data['confirmacion_voz'] ?? null;
+        if ($voz) {
+            abort_unless($estacion->codigo === 'PARRILLA' && $data['estado_cocina'] === 'servido'
+                && app(ConfiguracionService::class)->vozParrillaHabilitada(), 403, 'El asistente de voz de Parrilla está deshabilitado o la acción no está permitida.');
+        }
 
-        $resultado = DB::transaction(function () use ($data, $estacion, $kds) {
+        $resultado = DB::transaction(function () use ($data, $estacion, $kds, $voz) {
             $detalles = OrdenDetalle::with('orden')->whereIn('id', $data['ids'])
                 ->orderBy('id')->lockForUpdate()->get();
+            if ($voz) {
+                abort_if($detalles->count() !== count($data['ids']) || $detalles->contains(
+                    fn ($detalle) => (int) $detalle->orden_id !== (int) $voz['orden_id'] || (int) $detalle->estacion_id !== (int) $estacion->id
+                ), 409, 'Los productos de esta ficha cambiaron. Consulta la ficha de nuevo.');
+            }
 
             foreach ($detalles as $detalle) {
                 if ($detalle->orden?->esPreordenProgramada()) {
@@ -250,6 +265,8 @@ class CocinaController extends Controller
                 $kds->sincronizarDetalle($detalle);
                 $estado = OrdenDetalleEstacion::where('orden_detalle_id', $detalle->id)
                     ->where('estacion_id', $estacion->id)->lockForUpdate()->firstOrFail();
+                abort_if($voz && !in_array($estado->estado, ['pendiente', 'en_preparacion'], true), 409,
+                    'El estado de esta ficha cambió. Consulta la ficha de nuevo.');
 
                 if (
                     $estacion->codigo === 'PARRILLA'
@@ -276,8 +293,13 @@ class CocinaController extends Controller
             }
 
             $ordenes = Orden::whereIn('id', $detalles->pluck('orden_id')->unique())
+                ->when($voz, fn ($query) => $query->operativas()->deFechaOperativa(now()->toDateString()))
                 ->orderBy('id')->lockForUpdate()->get();
+            abort_if($voz && $ordenes->isEmpty(), 409, 'La ficha ya no está activa para el día de hoy.');
             foreach ($ordenes as $orden) {
+                abort_if($voz && ((int) $orden->version !== (int) $voz['version']
+                    || !in_array($orden->estado, ['pendiente', 'preparando', 'listo'], true) || $orden->esPreordenProgramada()),
+                    409, 'Esta ficha cambió o ya no está activa. Consulta la ficha de nuevo.');
                 $pendiente = OrdenDetalleEstacion::whereHas('detalle', fn ($query) => $query->where('orden_id', $orden->id))
                     ->whereNotIn('estado', ['servido', 'recogido'])->exists();
                 $orden->update(['estado' => $pendiente ? 'preparando' : 'listo']);
@@ -328,7 +350,7 @@ class CocinaController extends Controller
         }
 
         return response()->json([
-            'ids' => Orden::where('tipo_flujo', 'preorden')->where('estado_preorden', 'programada')
+            'ids' => Orden::where('tipo_flujo', 'preorden')->where('estado_preorden', 'programada')->where('estado', '!=', 'cancelado')
                 ->whereIn('tipo_orden', $estacion->codigo === 'PARRILLA' ? ['dine-in', 'to-go', 'delivery'] : ['dine-in', 'to-go'])
                 ->where(fn ($q) => $q->whereNull('estado_solicitud')->orWhere('estado_solicitud', 'aceptada'))
                 ->whereDate('fecha_programada', $fecha)
@@ -429,14 +451,19 @@ class CocinaController extends Controller
         ];
     }
 
-    /** Una sola orden de cobro puede producir dos fichas operativas independientes. */
+    /** Una sola orden de cobro puede producir fichas operativas independientes por destino. */
     private function separarFichasPorDestino($ordenes)
     {
         return $ordenes->flatMap(function (array $orden) {
+            $destinoPredeterminado = match ($orden['tipo_orden'] ?? 'dine-in') {
+                'delivery' => 'delivery',
+                'to-go' => 'llevar',
+                default => 'mesa',
+            };
             $grupos = collect($orden['detalles'] ?? [])->groupBy(
-                fn (array $detalle) => ($detalle['destino_entrega'] ?? ($orden['tipo_orden'] === 'dine-in' ? 'mesa' : 'llevar')) === 'llevar'
-                    ? 'llevar'
-                    : 'mesa'
+                fn (array $detalle) => in_array($detalle['destino_entrega'] ?? $destinoPredeterminado, ['mesa', 'llevar', 'delivery'], true)
+                    ? ($detalle['destino_entrega'] ?? $destinoPredeterminado)
+                    : $destinoPredeterminado
             );
             $mixta = $grupos->count() > 1;
 
@@ -445,10 +472,18 @@ class CocinaController extends Controller
                 $ficha['detalles'] = $detalles->values()->all();
                 $ficha['destino_entrega'] = $destino;
                 $ficha['es_mixta'] = $mixta;
-                $ficha['sufijo_ficha'] = $mixta ? ($destino === 'mesa' ? 'A' : 'B') : null;
+                $ficha['sufijo_ficha'] = $mixta ? match ($destino) {
+                    'mesa' => 'A',
+                    'llevar' => 'B',
+                    'delivery' => 'C',
+                } : null;
                 $ficha['ficha_clave'] = $orden['id'].'-'.$destino;
                 $ficha['tipo_orden_original'] = $orden['tipo_orden'];
-                if ($orden['tipo_orden'] === 'dine-in' && $destino === 'llevar') $ficha['tipo_orden'] = 'to-go';
+                $ficha['tipo_orden'] = match ($destino) {
+                    'mesa' => 'dine-in',
+                    'llevar' => 'to-go',
+                    'delivery' => 'delivery',
+                };
                 return $ficha;
             })->values();
         })->values();
