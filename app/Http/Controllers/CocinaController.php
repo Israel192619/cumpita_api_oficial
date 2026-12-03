@@ -49,7 +49,7 @@ class CocinaController extends Controller
         $preordenesTempranas = collect();
         if ($fecha === $inicioVentana->toDateString()) {
             $preordenesTempranas = Orden::when($ids !== null, fn ($query) => $query->whereKey($ids))->with([
-                'cliente', 'mesa:id,numero', 'mesero:id,name', 'detalles.producto.categoria',
+                'cliente', 'mesa:id,numero', 'mesero:id,name', 'asignacionesServicio.mesero:id,name', 'detalles.producto.categoria',
                 'detalles.estacion', 'detalles.estadosEstacion.estacion:id,nombre,codigo',
                 'detalles.combinacion.opciones.modificador:id,nombre,estacion_id,color_fondo',
                 'detalles.opciones.modificadorOpcion.modificador:id,nombre,estacion_id,color_fondo',
@@ -64,7 +64,7 @@ class CocinaController extends Controller
         }
 
         $ordenes = Orden::when($ids !== null, fn ($query) => $query->whereKey($ids))->with([
-            'cliente', 'mesa:id,numero', 'mesero:id,name', 'detalles.producto.categoria',
+            'cliente', 'mesa:id,numero', 'mesero:id,name', 'asignacionesServicio.mesero:id,name', 'detalles.producto.categoria',
             'detalles.estacion', 'detalles.estadosEstacion.estacion:id,nombre,codigo',
             'detalles.combinacion.opciones.modificador:id,nombre,estacion_id,color_fondo',
             'detalles.opciones.modificadorOpcion.modificador:id,nombre,estacion_id,color_fondo',
@@ -124,7 +124,8 @@ class CocinaController extends Controller
         // ficha, evitando que el operador pierda de vista el resto del pedido.
 
         $preordenes = Orden::when($ids !== null, fn ($query) => $query->whereKey($ids))->with([
-            'cliente', 'mesa:id,numero', 'mesero:id,name', 'detalles.producto.categoria', 'detalles.estacion',
+            'cliente', 'mesa:id,numero', 'mesero:id,name', 'asignacionesServicio.mesero:id,name',
+            'detalles.producto.categoria', 'detalles.estacion',
             'detalles.combinacion.opciones.modificador:id,nombre,estacion_id,color_fondo',
             'detalles.opciones.modificadorOpcion.modificador:id,nombre,estacion_id,color_fondo',
         ])->where('tipo_flujo', 'preorden')->where('estado_preorden', 'programada')->where('estado', '!=', 'cancelado')->where(fn ($q) => $q->whereNull('estado_solicitud')->orWhere('estado_solicitud', 'aceptada'))
@@ -434,6 +435,7 @@ class CocinaController extends Controller
             'cliente' => $orden->cliente,
             'mesa' => $orden->mesa,
             'mesero' => $orden->mesero,
+            'asignaciones_servicio' => $orden->asignacionesServicio->toArray(),
             'observaciones' => $orden->comentarioGeneral(),
             'bloqueada' => true,
             'detalles' => $orden->detalles->map(function (OrdenDetalle $detalle) use ($estacionId) {
@@ -460,8 +462,10 @@ class CocinaController extends Controller
             $grupos = collect($orden['detalles'] ?? [])->groupBy(
                 fn (array $detalle) => $this->destinoKds($detalle['destino_entrega'] ?? null, $orden['tipo_orden'])
             );
+            $asignaciones = collect($orden['asignaciones_servicio'])->keyBy('destino_entrega');
+            unset($orden['asignaciones_servicio']);
 
-            return $grupos->map(function ($detalles, string $destino) use ($orden) {
+            return $grupos->map(function ($detalles, string $destino) use ($orden, $asignaciones) {
                 $ficha = $orden;
                 $ficha['detalles'] = $detalles->values()->all();
                 $ficha['destino_entrega'] = $destino;
@@ -470,6 +474,12 @@ class CocinaController extends Controller
                     'llevar' => 'B',
                     'delivery' => 'C',
                 } : null;
+                if ($orden['es_mixta']) {
+                    $responsableProgramado = ($orden['estado_preorden'] ?? null) === 'programada'
+                        ? ($orden['mesero'] ?? null) : null;
+                    $ficha['mesero'] = $asignaciones->get($destino)['mesero'] ?? $responsableProgramado;
+                    $ficha['mesero_id'] = data_get($ficha['mesero'], 'id');
+                }
                 $ficha['ficha_clave'] = $orden['id'].'-'.$destino;
                 $ficha['tipo_orden_original'] = $orden['tipo_orden'];
                 $ficha['tipo_orden'] = match ($destino) {
