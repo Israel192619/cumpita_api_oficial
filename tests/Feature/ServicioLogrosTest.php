@@ -352,7 +352,7 @@ class ServicioLogrosTest extends TestCase
 
  public function test_rotacion_de_cine_aplica_desde_su_fecha_y_preserva_la_edicion_anterior(): void
  {
-  $inicio = now()->setDate(2026, 12, 4)->startOfDay();
+  $inicio = now()->setDate(2026, 12, 3)->startOfDay();
   $anterior = $inicio->copy()->subDay()->toDateString();
   $actual = $inicio->toDateString();
   $this->travelTo($inicio);

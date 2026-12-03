@@ -10,7 +10,7 @@ class ServicioLogrosService
 
     public const ROTACION_DESDE = '2026-11-26';
 
-    public const CINE_DESDE = '2026-12-04';
+    public const CINE_DESDE = '2026-12-03';
 
     public const METAS_ANTERIORES = [
         ['cantidad' => 5, 'nombre' => 'Brújula de Jack Sparrow', 'material' => 'Brújula de Jack Sparrow'],
