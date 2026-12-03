@@ -1,7 +1,7 @@
 <?php
 namespace Tests\Feature;
 
-use App\Models\{Categoria, Cliente, EstacionTrabajo, Modificador, ModificadorOpcion, Producto, ProductoCombinacion, Role, User};
+use App\Models\{Categoria, Cliente, EstacionTrabajo, Modificador, ModificadorOpcion, Orden, Producto, ProductoCombinacion, Role, User};
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 use Tymon\JWTAuth\Facades\JWTAuth;
@@ -45,6 +45,75 @@ class CocinaPedidosTest extends TestCase
         $this->assertSame('B', $fichas['llevar']['sufijo_ficha']);
         $this->assertSame('Comer aquí', $fichas['mesa']['detalles'][0]['producto']['nombre']);
         $this->assertSame('Retirar luego', $fichas['llevar']['detalles'][0]['producto']['nombre']);
+    }
+
+    public function test_un_adicional_de_otro_destino_conserva_la_letra_aunque_cada_estacion_vea_una_sola_ficha(): void
+    {
+        $this->travelTo(now()->setTime(12, 0));
+        $admin = User::factory()->create(['role_id' => Role::create(['nombre' => 'Administrador'])->id]);
+        $rolMesero = Role::create(['nombre' => 'Mesero']);
+        [$mesero, $meseroLlevar, $meseroDelivery] = collect(['Ana', 'Luis', 'Rosa'])
+            ->map(fn (string $nombre) => User::factory()->create(['role_id' => $rolMesero->id, 'name' => $nombre]))
+            ->all();
+        $cliente = Cliente::create(['nombre' => 'Cliente mixto']);
+        $categoria = Categoria::create(['nombre' => 'Platos']);
+        $cocina = EstacionTrabajo::create(['codigo' => 'COCINA', 'nombre' => 'Cocina', 'activa' => true, 'orden' => 1]);
+        $parrilla = EstacionTrabajo::create(['codigo' => 'PARRILLA', 'nombre' => 'Parrilla', 'activa' => true, 'orden' => 2]);
+        $plato = Producto::create(['categoria_id' => $categoria->id, 'estacion_id' => $cocina->id,
+            'nombre' => 'Plato para mesa', 'precio' => 20, 'activo' => true, 'maneja_stock' => false]);
+        $extra = Producto::create(['categoria_id' => $categoria->id, 'estacion_id' => $parrilla->id,
+            'nombre' => 'Extra para llevar', 'precio' => 30, 'activo' => true, 'maneja_stock' => false]);
+        $adminToken = JWTAuth::fromUser($admin);
+        $id = $this->withToken($adminToken)->postJson('/api/ordenes', [
+            'cliente_id' => $cliente->id, 'tipo_orden' => 'dine-in', 'subtotal' => 20, 'total' => 20,
+            'items' => [['producto_id' => $plato->id, 'cantidad' => 1, 'precio_unitario' => 20, 'destino_entrega' => 'mesa']],
+        ])->assertCreated()->json('orden.id');
+        $tablero = '/api/kds/pedidos?fecha='.now()->toDateString().'&orden_ids[]='.$id.'&estacion=';
+
+        $this->getJson($tablero.'COCINA')->assertOk()->assertJsonPath('ordenes.0.sufijo_ficha', null);
+        $this->withToken(JWTAuth::fromUser($mesero))->postJson('/api/servicio/ordenes/'.$id.'/adicionales', [
+            'producto_id' => $extra->id, 'cantidad' => 1, 'destino_entrega' => 'llevar',
+        ])->assertCreated();
+        $this->assertDatabaseCount('ordenes', 1);
+        $this->withToken($adminToken)->getJson($tablero.'PARRILLA')->assertOk()
+            ->assertJsonPath('ordenes.0.mesero', null);
+        foreach (['mesa' => $mesero, 'llevar' => $meseroLlevar] as $destino => $responsable) {
+            $this->withToken(JWTAuth::fromUser($responsable))->postJson('/api/servicio/fichas/'.$id.'/tomar', [
+                'destino_entrega' => $destino,
+            ])->assertOk();
+        }
+        $this->withToken($adminToken);
+
+        $verificar = function (string $lista) use ($tablero, $id, $plato, $extra, $mesero, $meseroLlevar) {
+            $fichas = [['COCINA', 'mesa', 'A', $plato, $mesero], ['PARRILLA', 'llevar', 'B', $extra, $meseroLlevar]];
+            foreach ($fichas as [$estacion, $destino, $letra, $producto, $responsable]) {
+                $this->getJson($tablero.$estacion)->assertOk()->assertJsonCount(1, $lista)
+                    ->assertJsonPath($lista.'.0.ficha_clave', $id.'-'.$destino)
+                    ->assertJsonPath($lista.'.0.es_mixta', true)
+                    ->assertJsonPath($lista.'.0.sufijo_ficha', $letra)
+                    ->assertJsonPath($lista.'.0.mesero.id', $responsable->id)
+                    ->assertJsonPath($lista.'.0.mesero.name', $responsable->name)
+                    ->assertJsonMissingPath($lista.'.0.asignaciones_servicio')
+                    ->assertJsonCount(1, $lista.'.0.detalles')
+                    ->assertJsonPath($lista.'.0.detalles.0.producto_id', $producto->id);
+            }
+        };
+        $verificar('ordenes');
+        $orden = Orden::findOrFail($id);
+        $orden->update(['tipo_flujo' => 'preorden', 'estado_preorden' => 'programada', 'fecha_programada' => now()->addHour()]);
+        $verificar('preordenes_programadas');
+        $orden->update(['fecha_programada' => now()->addMinutes(3)]);
+        $verificar('ordenes');
+
+        $orden->update(['tipo_flujo' => 'normal', 'estado_preorden' => null, 'fecha_programada' => null]);
+        $this->withToken(JWTAuth::fromUser($meseroDelivery))->postJson('/api/servicio/ordenes/'.$id.'/adicionales', [
+            'producto_id' => $extra->id, 'cantidad' => 1, 'destino_entrega' => 'delivery',
+        ])->assertCreated();
+        $this->postJson('/api/servicio/fichas/'.$id.'/tomar', ['destino_entrega' => 'delivery'])->assertOk();
+        $fichasParrilla = collect($this->withToken($adminToken)->getJson($tablero.'PARRILLA')
+            ->assertOk()->assertJsonCount(2, 'ordenes')->json('ordenes'))->keyBy('sufijo_ficha');
+        $this->assertSame('Luis', $fichasParrilla['B']['mesero']['name']);
+        $this->assertSame('Rosa', $fichasParrilla['C']['mesero']['name']);
     }
 
     public function test_combinacion_guarda_snapshot_y_llega_a_cocina_sin_perder_opciones(): void

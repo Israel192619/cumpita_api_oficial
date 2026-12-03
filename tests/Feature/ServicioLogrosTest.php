@@ -91,6 +91,50 @@ class ServicioLogrosTest extends TestCase
   $this->assertSame(4, $this->total($this->a));
   $this->assertSame(10, $producto->fresh()->stock);
  }
+ public function test_dos_meseros_pueden_confirmar_sus_fichas_a_y_b_aunque_ambos_hayan_marcado_los_productos(): void
+ {
+  $orden = $this->order(['estado' => 'listo', 'mesero_id' => null, 'cubiertos_entregados' => false]);
+  $estacion = EstacionTrabajo::firstOrCreate(['codigo' => 'COCINA'], ['nombre' => 'Cocina', 'activa' => true, 'orden' => 1]);
+  $producto = Producto::create([
+   'nombre' => 'Plato', 'categoria_id' => Categoria::create(['nombre' => 'Platos'])->id,
+   'estacion_id' => $estacion->id, 'precio' => 25,
+  ]);
+  $tokens = ['mesa' => JWTAuth::fromUser($this->a), 'llevar' => JWTAuth::fromUser($this->b)];
+  $detalles = [];
+  foreach (['mesa' => $this->a, 'llevar' => $this->b] as $destino => $mesero) {
+   OrdenServicioAsignacion::create(['orden_id' => $orden->id, 'destino_entrega' => $destino, 'mesero_id' => $mesero->id, 'tomada_en' => now()]);
+   $detalles[$destino] = OrdenDetalle::create([
+    'orden_id' => $orden->id, 'producto_id' => $producto->id, 'estacion_id' => $estacion->id,
+    'cantidad' => 1, 'precio_unitario' => 25, 'destino_entrega' => $destino, 'estado_cocina' => 'listo_para_recoger',
+   ]);
+   $detalles[$destino]->estadosEstacion()->create(['estacion_id' => $estacion->id, 'estado' => 'listo_para_recoger']);
+  }
+  $fichas = '/api/servicio/fichas';
+  $base = $fichas.'/'.$orden->id;
+  $llevar = '/api/servicio/detalles/'.$detalles['llevar']->id;
+
+  $this->withToken($tokens['mesa'])->postJson($llevar.'/colaborar', ['accion' => 'llevar'])->assertOk();
+  $this->withToken($tokens['llevar'])->postJson($base.'/entregar', ['destino_entrega' => 'llevar'])->assertConflict();
+  $this->postJson($llevar.'/colaborar', ['accion' => 'entregar'])->assertForbidden();
+  $this->postJson($llevar.'/colaborar', ['accion' => 'cancelar'])->assertOk();
+
+  foreach ($detalles as $destino => $detalle) {
+   $this->withToken($tokens[$destino])->patchJson('/api/servicio/detalles/'.$detalle->id.'/confirmar')->assertOk();
+  }
+  $this->withToken($tokens['mesa'])->postJson($base.'/entregar', ['destino_entrega' => 'llevar'])->assertForbidden();
+  $this->postJson($base.'/entregar', ['destino_entrega' => 'mesa'])->assertUnprocessable();
+  $this->patchJson($base.'/cubiertos', ['cubiertos_entregados' => true])->assertOk();
+  $this->postJson($base.'/entregar', ['destino_entrega' => 'mesa'])->assertOk();
+  $this->assertSame('listo', $orden->fresh()->estado);
+
+  $this->withToken($tokens['llevar'])->getJson($fichas)->assertOk()
+   ->assertJsonCount(1, 'mis_fichas')->assertJsonPath('mis_fichas.0.sufijo_ficha', 'B');
+  $this->postJson($base.'/entregar', ['destino_entrega' => 'llevar'])->assertOk();
+  $this->assertSame('entregado', $orden->fresh()->estado);
+  $this->assertSame(1, $this->total($this->a));
+  $this->assertSame(1, $this->total($this->b));
+ }
+
  public function test_ayuda_suma_al_entregar_y_la_revision_positiva_no_duplica(): void
  {
   $orden=$this->order(['estado'=>'preparando']);

@@ -18,6 +18,7 @@ use App\Services\ServicioColaboracionService;
 use App\Services\ServicioTrabajoWebPushService;
 use App\Services\PreordenActivationService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
@@ -260,10 +261,8 @@ class ServicioController extends Controller
                     $detalle->update(['estado_cocina' => 'servido', 'fecha_servido' => now()]);
                     $colaboracion->registrar($detalle, $mesero->id, 'entregar', $estadoAnterior);
                 }
-                $this->registrarEntregaFicha($orden, $mesero->id, $destino);
-                $todosEntregados = OrdenDetalle::with('historialCambios.user')->where('orden_id', $orden->id)->get()->every(
-                    fn ($detalle) => !empty($colaboracion->estado($detalle)['entregado_por_id'])
-                );
+                $this->registrarEntregaFicha($orden, $mesero->id, $destino, $detalles->pluck('id'));
+                $todosEntregados = $this->todasLasFichasEntregadas($orden);
                 $orden->update([
                     'estado' => $todosEntregados ? 'entregado' : $orden->estado,
                     'entregada_en' => $todosEntregados ? now() : null,
@@ -435,7 +434,13 @@ class ServicioController extends Controller
                 abort_unless($listo || $this->esSalidaInmediata($detalle, $orden), 422, 'El producto todavía no está listo para llevar.');
             } else {
                 abort_unless($transportista !== null, 409, 'Primero indica que llevarás el producto.');
-                abort_unless($transportista === $mesero->id || ($accion === 'cancelar' && $orden->mesero_id === $mesero->id), 403, 'Solo quien lleva el producto puede confirmar su entrega.');
+                if ($transportista !== $mesero->id) {
+                    abort_unless($accion === 'cancelar', 403, 'Solo quien lleva el producto puede confirmar su entrega.');
+                    $orden->loadMissing(['detalles', 'asignacionesServicio']);
+                    $destino = $detalle->destino_entrega ?? $this->destinoPredeterminado($orden);
+                    abort_unless($this->responsableFichaId($orden, $destino) === (int) $mesero->id, 403,
+                        'Solo quien lleva el producto o el mesero responsable de esta ficha puede cancelar el traslado.');
+                }
             }
             if ($accion === 'entregar') {
                 $estadoAnterior = $this->estadoAnteriorEntrega($detalle);
@@ -656,11 +661,8 @@ class ServicioController extends Controller
             }
             // Los checks de producto registran quién lo llevó, pero no cierran la
             // ficha. Este registro separado prueba que se pulsó Entregar.
-            $this->registrarEntregaFicha($orden, $mesero->id, $destino);
-            $orden->load('detalles.historialCambios.user');
-            $todoElPedidoEntregado = $orden->detalles->isNotEmpty() && $orden->detalles->every(
-                fn ($detalle) => !empty(app(ServicioColaboracionService::class)->estado($detalle)['entregado_por_id'])
-            );
+            $this->registrarEntregaFicha($orden, $mesero->id, $destino, $detallesGrupo->pluck('id'));
+            $todoElPedidoEntregado = $this->todasLasFichasEntregadas($orden);
             $orden->update([
                 'estado' => $todoElPedidoEntregado ? 'entregado' : $orden->estado,
                 'entregada_en' => $todoElPedidoEntregado ? now() : null,
@@ -746,7 +748,7 @@ class ServicioController extends Controller
             return $orden;
         });
 
-        $this->notificarTrasRespuesta($orden, 'cubiertos');
+        $this->notificarTrasRespuesta($orden, 'cubiertos', 'mesa');
 
         return response()->json([
             'message' => $orden->cubiertos_entregados ? 'Cubiertos marcados como entregados.' : 'Cubiertos marcados como pendientes.',
@@ -845,22 +847,9 @@ class ServicioController extends Controller
             : null;
         // Cocina y Parrilla usan `servido` para indicar que terminaron su parte.
         // Una ficha solo deja Servicio cuando un mesero registró la entrega real.
-        // Un cierre de Servicio no cubre unidades agregadas después al mismo destino.
-        $idsDetallesGrupo = $detalles->pluck('id');
-        $ultimoAdicionalId = $orden->historialCambios
-            ->filter(fn ($cambio) => $cambio->tipo_cambio === 'detalle_agregado'
-                && $idsDetallesGrupo->contains($cambio->orden_detalle_id ?? ($cambio->datos_nuevo['detalle_id'] ?? null)))
-            ->max('id') ?? 0;
         $grupoEntregado = $orden->estado === 'entregado'
             || ($detalles->isNotEmpty() && $pendientesApoyo->isEmpty()
-                && $orden->historialCambios->contains(function ($cambio) use ($destino, $ultimoAdicionalId) {
-                $datos = $cambio->datos_nuevo ?? [];
-                return $cambio->orden_detalle_id === null
-                    && ($datos['origen'] ?? null) === 'servicio_ficha'
-                    && ($datos['accion'] ?? null) === 'entregar'
-                    && ($datos['destino_entrega'] ?? null) === $destino
-                    && (int) $cambio->id > (int) $ultimoAdicionalId;
-            }));
+                && $this->tieneCierreVigente($orden, $destino, $detalles->pluck('id')));
         $tipoVisual = match ($destino) {
             'mesa' => 'dine-in',
             'llevar' => 'to-go',
@@ -1048,23 +1037,54 @@ class ServicioController extends Controller
         ];
     }
 
-    private function registrarEntregaFicha(Orden $orden, int $usuarioId, string $destino): void
+    private function todasLasFichasEntregadas(Orden $orden): bool
     {
-        HistorialCambioOrden::firstOrCreate([
+        $orden->load('detalles.historialCambios.user');
+        $predeterminado = $this->destinoPredeterminado($orden);
+        $grupos = $orden->detalles->groupBy(fn (OrdenDetalle $detalle) => $detalle->destino_entrega ?? $predeterminado);
+        $colaboracion = app(ServicioColaboracionService::class);
+
+        return $grupos->isNotEmpty() && $grupos->every(
+            fn (Collection $detalles, string $destino) => $this->tieneCierreVigente($orden, $destino, $detalles->pluck('id'))
+                && $detalles->every(fn ($detalle) => !empty($colaboracion->estado($detalle)['entregado_por_id']))
+        );
+    }
+
+    private function tieneCierreVigente(Orden $orden, string $destino, Collection $idsDetalles): bool
+    {
+        // Un cierre no cubre unidades agregadas después al mismo destino.
+        $ultimoAdicionalId = $orden->historialCambios
+            ->filter(fn ($cambio) => $cambio->tipo_cambio === 'detalle_agregado'
+                && $idsDetalles->contains($cambio->orden_detalle_id ?? ($cambio->datos_nuevo['detalle_id'] ?? null)))
+            ->max('id') ?? 0;
+
+        return $orden->historialCambios->contains(function ($cambio) use ($destino, $ultimoAdicionalId) {
+            $datos = $cambio->datos_nuevo ?? [];
+            return $cambio->orden_detalle_id === null
+                && ($datos['origen'] ?? null) === 'servicio_ficha'
+                && ($datos['accion'] ?? null) === 'entregar'
+                && ($datos['destino_entrega'] ?? null) === $destino
+                && (int) $cambio->id > (int) $ultimoAdicionalId;
+        });
+    }
+
+    private function registrarEntregaFicha(Orden $orden, int $usuarioId, string $destino, Collection $idsDetalles): void
+    {
+        $orden->loadMissing('historialCambios');
+        if ($this->tieneCierreVigente($orden, $destino, $idsDetalles)) return;
+
+        $orden->historialCambios->push(HistorialCambioOrden::create([
             'orden_id' => $orden->id,
             'orden_detalle_id' => null,
+            'user_id' => $usuarioId,
             'tipo_cambio' => 'estado_cambiado',
             'datos_nuevo' => [
                 'origen' => 'servicio_ficha',
                 'accion' => 'entregar',
                 'destino_entrega' => $destino,
             ],
-        ], [
-            'user_id' => $usuarioId,
-        ]);
+        ]));
         DB::afterCommit(fn () => app(\App\Services\ServicioLogrosService::class)->invalidar($usuarioId));
-        $orden->unsetRelation('historialCambios');
-        $orden->load('historialCambios');
     }
 
     private function registrarLiberacion(Orden $orden, int $meseroId, string $motivo): void
