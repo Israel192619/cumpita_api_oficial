@@ -349,4 +349,34 @@ class ServicioLogrosTest extends TestCase
   $this->assertSame(range(5,45,5),array_column($current['metas'],'cantidad'));$this->assertSame('Estación Espacial Internacional',$current['metas'][7]['nombre']);$this->assertSame('Voyager 1',$current['metas'][8]['nombre']);
   $this->travelTo(now()->addDay());$history=$service->resumen($this->a->id,'2026-11-26');$this->assertCount(1,$history['metas']);$this->assertSame('Guantelete del Infinito',$history['metas'][0]['nombre']);
  }
+
+ public function test_rotacion_de_cine_aplica_desde_su_fecha_y_preserva_la_edicion_anterior(): void
+ {
+  $inicio = now()->setDate(2026, 12, 3)->startOfDay();
+  $anterior = $inicio->copy()->subDay()->toDateString();
+  $actual = $inicio->toDateString();
+  $this->travelTo($inicio);
+
+  foreach ([$anterior, $actual] as $fecha) {
+   for ($i = 0; $i < 5; $i++) {
+    $this->close($this->order(), $this->a, 'mesa', $fecha.' 00:00:00');
+   }
+  }
+
+  $service = app(ServicioLogrosService::class);
+  $historial = $service->resumen($this->a->id, $anterior);
+  $cine = $service->resumen($this->a->id, $actual);
+  $this->assertSame(['Guantelete del Infinito'], array_column($historial['metas'], 'nombre'));
+  $this->assertSame(range(5, 45, 5), array_column($cine['metas'], 'cantidad'));
+  $this->assertSame(5.0, $cine['puntos']);
+  $this->assertSame(
+   ['Wilson', 'El boleto dorado', 'La bicicleta voladora', 'La capa de invisibilidad',
+    'El neuralizador', 'La mochila de protones', 'El tablero de Jumanji',
+    'El control remoto universal', 'La lámpara del Genio'],
+   array_column($cine['metas'], 'nombre')
+  );
+
+  $this->travelTo($inicio->addDay());
+  $this->assertSame(['Wilson'], array_column($service->resumen($this->a->id, $actual)['metas'], 'nombre'));
+ }
 }

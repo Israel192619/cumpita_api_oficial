@@ -10,6 +10,8 @@ class ServicioLogrosService
 
     public const ROTACION_DESDE = '2026-11-26';
 
+    public const CINE_DESDE = '2026-12-03';
+
     public const METAS_ANTERIORES = [
         ['cantidad' => 5, 'nombre' => 'Brújula de Jack Sparrow', 'material' => 'Brújula de Jack Sparrow'],
         ['cantidad' => 10, 'nombre' => 'Sable de luz', 'material' => 'Sable de luz'],
@@ -37,10 +39,24 @@ class ServicioLogrosService
         ['cantidad' => 45, 'nombre' => 'Voyager 1', 'material' => 'Voyager 1'],
     ];
 
+    public const METAS_CINE = [
+        ['cantidad' => 5, 'nombre' => 'Wilson', 'material' => 'Wilson'],
+        ['cantidad' => 10, 'nombre' => 'El boleto dorado', 'material' => 'El boleto dorado'],
+        ['cantidad' => 15, 'nombre' => 'La bicicleta voladora', 'material' => 'La bicicleta voladora'],
+        ['cantidad' => 20, 'nombre' => 'La capa de invisibilidad', 'material' => 'La capa de invisibilidad'],
+        ['cantidad' => 25, 'nombre' => 'El neuralizador', 'material' => 'El neuralizador'],
+        ['cantidad' => 30, 'nombre' => 'La mochila de protones', 'material' => 'La mochila de protones'],
+        ['cantidad' => 35, 'nombre' => 'El tablero de Jumanji', 'material' => 'El tablero de Jumanji'],
+        ['cantidad' => 40, 'nombre' => 'El control remoto universal', 'material' => 'El control remoto universal'],
+        ['cantidad' => 45, 'nombre' => 'La lámpara del Genio', 'material' => 'La lámpara del Genio'],
+    ];
+
     public static function metasParaFecha(string $fecha): array
     {
         if ($fecha < self::HABILITADO_DESDE) return [];
-        return $fecha < self::ROTACION_DESDE ? self::METAS_ANTERIORES : self::METAS;
+        if ($fecha < self::ROTACION_DESDE) return self::METAS_ANTERIORES;
+        if ($fecha < self::CINE_DESDE) return self::METAS;
+        return self::METAS_CINE;
     }
 
     public function resumen(int $usuarioId, string $fecha): array
