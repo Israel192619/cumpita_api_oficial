@@ -395,6 +395,7 @@ class CocinaController extends Controller
     {
         $data = $orden->toArray();
         $data['observaciones'] = $orden->comentarioGeneral();
+        $data['es_mixta'] = $this->esMixta($orden);
         $data['detalles'] = $orden->detalles->map(function (OrdenDetalle $detalle) use ($estacionId, $activos) {
             $estado = $detalle->estadosEstacion->firstWhere('estacion_id', $estacionId);
             if (!$estado || !in_array($estado->estado, $activos, true)) return null;
@@ -429,6 +430,7 @@ class CocinaController extends Controller
             'tipo_orden' => $orden->tipo_orden,
             'tipo_flujo' => $orden->tipo_flujo,
             'estado_preorden' => $orden->estado_preorden,
+            'es_mixta' => $this->esMixta($orden),
             'cliente' => $orden->cliente,
             'mesa' => $orden->mesa,
             'mesero' => $orden->mesero,
@@ -455,24 +457,15 @@ class CocinaController extends Controller
     private function separarFichasPorDestino($ordenes)
     {
         return $ordenes->flatMap(function (array $orden) {
-            $destinoPredeterminado = match ($orden['tipo_orden'] ?? 'dine-in') {
-                'delivery' => 'delivery',
-                'to-go' => 'llevar',
-                default => 'mesa',
-            };
             $grupos = collect($orden['detalles'] ?? [])->groupBy(
-                fn (array $detalle) => in_array($detalle['destino_entrega'] ?? $destinoPredeterminado, ['mesa', 'llevar', 'delivery'], true)
-                    ? ($detalle['destino_entrega'] ?? $destinoPredeterminado)
-                    : $destinoPredeterminado
+                fn (array $detalle) => $this->destinoKds($detalle['destino_entrega'] ?? null, $orden['tipo_orden'])
             );
-            $mixta = $grupos->count() > 1;
 
-            return $grupos->map(function ($detalles, string $destino) use ($orden, $mixta) {
+            return $grupos->map(function ($detalles, string $destino) use ($orden) {
                 $ficha = $orden;
                 $ficha['detalles'] = $detalles->values()->all();
                 $ficha['destino_entrega'] = $destino;
-                $ficha['es_mixta'] = $mixta;
-                $ficha['sufijo_ficha'] = $mixta ? match ($destino) {
+                $ficha['sufijo_ficha'] = $orden['es_mixta'] ? match ($destino) {
                     'mesa' => 'A',
                     'llevar' => 'B',
                     'delivery' => 'C',
@@ -487,6 +480,25 @@ class CocinaController extends Controller
                 return $ficha;
             })->values();
         })->values();
+    }
+
+    private function esMixta(Orden $orden): bool
+    {
+        // La letra identifica el destino en todo el pedido, incluso si esta estación solo prepara uno.
+        return $orden->detalles
+            ->map(fn (OrdenDetalle $detalle) => $this->destinoKds($detalle->destino_entrega, $orden->tipo_orden))
+            ->unique()->count() > 1;
+    }
+
+    private function destinoKds(?string $destino, ?string $tipoOrden): string
+    {
+        if (in_array($destino, ['mesa', 'llevar', 'delivery'], true)) return $destino;
+
+        return match ($tipoOrden) {
+            'delivery' => 'delivery',
+            'to-go' => 'llevar',
+            default => 'mesa',
+        };
     }
 
     private function stockPreparadoParrilla(int $estacionId): array
