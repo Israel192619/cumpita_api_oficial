@@ -37,18 +37,23 @@ class AjusteStockController extends Controller
             'cantidad' => 'required|integer|min:0',
             'motivo' => 'nullable|string|max:255',
             'campo_stock' => 'sometimes|in:stock,stock_preparado',
+            'stock_esperado' => 'sometimes|required|integer|min:-2147483648|max:2147483647',
             'stock_preparado_final' => 'sometimes|required|integer|min:0|max:2147483647',
             'stock_preparado_esperado' => 'required_with:stock_preparado_final|integer|min:0',
         ]);
 
         $rol = mb_strtolower(trim($request->user('api')?->role?->nombre ?? ''));
         $esAdministrador = in_array($rol, ['admin', 'administrador', 'gerente'], true);
+        $campo = $data['campo_stock'] ?? 'stock';
         abort_if(array_key_exists('stock_preparado_final', $data) && !$esAdministrador, 403, 'Solo administración puede corregir pescados cortados.');
-        abort_if(($data['campo_stock'] ?? 'stock') === 'stock_preparado' && !$esAdministrador, 403, 'Solo administración puede corregir pescados cortados.');
-        abort_if(($data['campo_stock'] ?? 'stock') === 'stock_preparado' && $data['tipo'] !== 'CORRECCION', 422, 'Para pescados cortados indique la cantidad final contada.');
+        abort_if($campo === 'stock_preparado' && !$esAdministrador, 403, 'Solo administración puede corregir pescados cortados.');
+        abort_if($campo === 'stock_preparado' && $data['tipo'] !== 'CORRECCION', 422, 'Para pescados cortados indique la cantidad final contada.');
         abort_if(!$esAdministrador && $data['tipo'] !== 'ENTRADA', 403, 'El cajero solo puede registrar entradas de stock desde POS.');
+        $campoEsperado = $campo === 'stock_preparado' ? 'stock_preparado_esperado' : 'stock_esperado';
+        abort_if($data['tipo'] === 'CORRECCION' && !isset($data[$campoEsperado]), 422,
+            'Actualiza Toñito y revisa las existencias antes de guardar el conteo.');
 
-        return DB::transaction(function () use ($data) {
+        return DB::transaction(function () use ($data, $campo) {
             if ($data['tipo'] !== 'CORRECCION' && (int) $data['cantidad'] < 1) {
                 return response()->json(['message' => 'La cantidad debe ser mayor que cero.'], 422);
             }
@@ -61,13 +66,25 @@ class AjusteStockController extends Controller
                 : ModificadorOpcion::whereKey($data['modificador_opcion_id'])->lockForUpdate()->firstOrFail();
 
             if (!$inventariable->maneja_stock || $inventariable->stock === null) return response()->json(['message' => 'El elemento no tiene gestión de stock activa.'], 422);
-            $campo = $data['campo_stock'] ?? 'stock';
             $conPreparado = array_key_exists('stock_preparado_final', $data);
             if ($conPreparado && ($campo !== 'stock' || !($inventariable instanceof Producto) || !$inventariable->maneja_stock_preparado)) return response()->json(['message' => 'Este producto no admite el ajuste conjunto de pescados cortados.'], 422);
-            $preparadoAnterior = (int) ($inventariable->stock_preparado ?? 0);
-            if ($conPreparado && $preparadoAnterior !== (int) $data['stock_preparado_esperado']) return response()->json(['message' => 'La cantidad cortada cambió mientras editabas. Recarga el inventario y vuelve a revisar.'], 409);
-            $preparadoFinal = $conPreparado ? (int) $data['stock_preparado_final'] : $preparadoAnterior;
             if ($campo === 'stock_preparado' && (!($inventariable instanceof Producto) || !$inventariable->maneja_stock_preparado)) return response()->json(['message' => 'El producto no controla pescados cortados.'], 422);
+
+            $stockActual = (int) $inventariable->stock;
+            $preparadoAnterior = (int) ($inventariable->stock_preparado ?? 0);
+            $validaPreparado = $conPreparado || $campo === 'stock_preparado';
+            $cambioTotal = $campo === 'stock' && $data['tipo'] === 'CORRECCION'
+                && $stockActual !== (int) $data['stock_esperado'];
+            $cambioPreparado = $validaPreparado && $preparadoAnterior !== (int) $data['stock_preparado_esperado'];
+            if ($cambioTotal || $cambioPreparado) {
+                return response()->json([
+                    'message' => 'Las existencias cambiaron mientras editabas. Revisa el conteo antes de guardar.',
+                    'stock_actual' => $stockActual,
+                    'stock_preparado_actual' => $validaPreparado ? $preparadoAnterior : null,
+                ], 409);
+            }
+
+            $preparadoFinal = $conPreparado ? (int) $data['stock_preparado_final'] : $preparadoAnterior;
             $anterior = (int) $inventariable->{$campo};
             $final = $this->stockFinal($data['tipo'], $anterior, (int) $data['cantidad']);
 
