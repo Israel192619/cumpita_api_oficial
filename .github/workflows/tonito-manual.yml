@@ -1,0 +1,137 @@
+name: Toñito - publicación manual
+run-name: Toñito backend · ${{ inputs.operation }} · ${{ github.actor }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: 'Operación (check solo comprueba conexión)'
+        type: choice
+        required: true
+        default: check
+        options:
+          - check
+          - deploy
+          - rollback
+      confirmation:
+        description: 'Escribe PUBLICAR para deploy o REVERTIR para rollback; vacío para check'
+        type: string
+        default: ''
+      backup_id:
+        description: 'Solo rollback: identificador backup de una publicación anterior'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tonito-backend-production
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Validar activación manual
+        env:
+          OPERATION: ${{ inputs.operation }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          BACKUP_ID: ${{ inputs.backup_id }}
+        run: |
+          case "$OPERATION" in
+            check) ;;
+            deploy) test "$CONFIRMATION" = PUBLICAR ;;
+            rollback)
+              test "$CONFIRMATION" = REVERTIR
+              [[ "$BACKUP_ID" =~ ^[0-9]{1,20}-[0-9]{1,5}$ ]]
+              ;;
+            *) exit 64 ;;
+          esac
+
+  check:
+    needs: validate
+    if: inputs.operation == 'check'
+    runs-on: ubuntu-24.04
+    environment: tonito-production
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Comprobar SSH (solo lectura)
+        env:
+          TONITO_COMPONENT: backend
+          TONITO_SSH_HOST: '200.141.26.233'
+          TONITO_SSH_USER: tonito-deploy-backend
+          TONITO_DEPLOY_SSH_KEY: ${{ secrets.TONITO_DEPLOY_SSH_KEY }}
+        run: node .github/scripts/tonito-ssh.mjs check
+
+  build:
+    needs: validate
+    if: inputs.operation == 'deploy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        with:
+          php-version: '8.5'
+          extensions: mbstring, intl, pdo_mysql, bcmath, zip, gd, sodium
+          tools: composer:v2
+          coverage: none
+      - name: Preparar dependencias Laravel sin configuración de producción
+        run: composer install --no-dev --prefer-dist --no-scripts --no-interaction --optimize-autoloader
+      - name: Preparar paquete sin configuración privada
+        run: node .github/scripts/package-release.mjs backend
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: tonito-backend-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release/tonito.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    needs: [validate, build]
+    if: inputs.operation == 'deploy'
+    runs-on: ubuntu-24.04
+    environment: tonito-production
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: tonito-backend-${{ github.run_id }}-${{ github.run_attempt }}
+          path: incoming
+      - name: Publicar con respaldo y reversión automática
+        env:
+          TONITO_COMPONENT: backend
+          TONITO_SSH_HOST: '200.141.26.233'
+          TONITO_SSH_USER: tonito-deploy-backend
+          TONITO_DEPLOY_SSH_KEY: ${{ secrets.TONITO_DEPLOY_SSH_KEY }}
+        run: node .github/scripts/tonito-ssh.mjs deploy incoming/tonito.tar.gz
+
+  rollback:
+    needs: validate
+    if: inputs.operation == 'rollback'
+    runs-on: ubuntu-24.04
+    environment: tonito-production
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Restaurar respaldo del componente
+        env:
+          TONITO_COMPONENT: backend
+          TONITO_SSH_HOST: '200.141.26.233'
+          TONITO_SSH_USER: tonito-deploy-backend
+          TONITO_DEPLOY_SSH_KEY: ${{ secrets.TONITO_DEPLOY_SSH_KEY }}
+          BACKUP_ID: ${{ inputs.backup_id }}
+        run: node .github/scripts/tonito-ssh.mjs rollback "$BACKUP_ID"
