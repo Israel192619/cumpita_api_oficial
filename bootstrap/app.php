@@ -2,6 +2,7 @@
 
 use App\Http\Middleware\JwtMiddleware;
 use App\Http\Middleware\EnsureModuleAccess;
+use App\Http\Middleware\RegistrarDiagnostico;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
@@ -15,6 +16,7 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
+        $middleware->api(append: [RegistrarDiagnostico::class]);
         $middleware->alias([
             'jwt' => JwtMiddleware::class,
             'access' => EnsureModuleAccess::class,

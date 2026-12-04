@@ -11,6 +11,7 @@ class EnsureModuleAccess
     /** @var array<string, list<string>> */
     private const ACCESS = [
         'admin' => [],
+        'diagnostico' => ['soporte'],
         'pos' => ['cajero', 'caja'],
         'captura-preorden' => ['cajero', 'caja', 'mesero'],
         'caja' => ['cajero', 'caja'],

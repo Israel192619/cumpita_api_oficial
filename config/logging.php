@@ -1,6 +1,7 @@
 <?php
 
 use Monolog\Handler\NullHandler;
+use Monolog\Formatter\JsonFormatter;
 use Monolog\Handler\StreamHandler;
 use Monolog\Handler\SyslogUdpHandler;
 use Monolog\Processor\PsrLogMessageProcessor;
@@ -51,6 +52,17 @@ return [
     */
 
     'channels' => [
+        ...collect(['incidencias', 'productos', 'modificadores'])->mapWithKeys(fn (string $seccion) => [
+            'diagnostico_'.$seccion => [
+                'driver' => 'daily',
+                'path' => storage_path("logs/diagnostico-{$seccion}.log"),
+                'days' => 14,
+                'level' => 'info',
+                'permission' => 0640,
+                'locking' => true,
+                'formatter' => JsonFormatter::class,
+            ],
+        ])->all(),
 
         'stack' => [
             'driver' => 'stack',

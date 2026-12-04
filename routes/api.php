@@ -56,6 +56,10 @@ Route::prefix('publico')->middleware('throttle:120,1')->group(function () {
 });
 
 Route::middleware('jwt')->group(function () {
+    Route::get('diagnostico', [\App\Http\Controllers\DiagnosticoController::class, 'index'])
+        ->middleware(['access:diagnostico', 'throttle:60,1,diagnostico-lectura-']);
+    Route::post('diagnostico/incidencias', [\App\Http\Controllers\DiagnosticoController::class, 'incidencia'])
+        ->middleware('throttle:8,1,diagnostico-incidencia-');
     Route::get('configuracion', [\App\Http\Controllers\ConfiguracionController::class, 'show']);
     Route::put('configuracion', [\App\Http\Controllers\ConfiguracionController::class, 'update'])->middleware('access:admin');
     Route::post('/logout', [AuthController::class, 'logout']);
@@ -66,6 +70,10 @@ Route::middleware('jwt')->group(function () {
     Route::delete('web-push/subscriptions', [WebPushSubscriptionController::class, 'destroy']);
 
     Route::middleware('access:admin')->group(function () {
+        Route::post('diagnostico/soporte', [\App\Http\Controllers\DiagnosticoController::class, 'prepararSoporte'])->middleware('throttle:6,1,diagnostico-soporte-');
+        Route::post('diagnostico/avisos/estado', [\App\Http\Controllers\DiagnosticoController::class, 'estadoAvisos'])->middleware('throttle:30,1,diagnostico-avisos-estado-');
+        Route::post('diagnostico/avisos', [\App\Http\Controllers\DiagnosticoController::class, 'avisos'])->middleware('throttle:4,1,diagnostico-avisos-');
+        Route::delete('diagnostico/avisos', [\App\Http\Controllers\DiagnosticoController::class, 'desactivarAvisos'])->middleware('throttle:4,1,diagnostico-avisos-');
         Route::get('auth/tv/devices', [TvAuthController::class, 'index']);
         Route::delete('auth/tv/devices/{device}', [TvAuthController::class, 'destroy']);
         Route::get('servicio/logros', [\App\Http\Controllers\ServicioLogrosAdminController::class, 'index']);
