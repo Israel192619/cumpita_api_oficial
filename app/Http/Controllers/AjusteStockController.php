@@ -181,6 +181,11 @@ class AjusteStockController extends Controller
                 ] as $campo => [$valorAnterior, $valorFinal, $cantidad]) {
                     if ($valorAnterior === $valorFinal) continue;
                     $cambios[$campo] = $valorFinal;
+                    DB::afterCommit(fn () => app(\App\Services\DiagnosticoOperativo::class)->registrar($esProducto ? 'productos' : 'modificadores', [
+                        'id' => $elemento->id, 'nombre' => $elemento->nombre,
+                        'campo' => $campo, 'anterior' => $valorAnterior, 'actual' => $valorFinal,
+                        'operacion' => 'api/ajustes-stock/masivo',
+                    ]));
                     $movimientos[] = AjusteStock::create([
                         'producto_id' => $esProducto ? $elemento->id : null,
                         'modificador_opcion_id' => $esProducto ? null : $elemento->id,

@@ -18,4 +18,9 @@ class WebPushSubscription extends Model
     ];
 
     protected $casts = ['last_seen_at' => 'datetime'];
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
+    }
 }

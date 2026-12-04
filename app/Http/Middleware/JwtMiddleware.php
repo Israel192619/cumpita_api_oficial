@@ -29,6 +29,13 @@ class JwtMiddleware
         } catch (Exception $e) {
             return response()->json(['error' => 'Unauthorized'], 401);
         }
+        if (mb_strtolower(trim($user?->role?->nombre ?? '')) === 'soporte') {
+            $ruta = $request->route()?->uri();
+            $lectura = $request->isMethod('GET') && in_array($ruta, ['api/me', 'api/diagnostico'], true);
+            abort_unless($lectura || ($request->isMethod('POST') && $ruta === 'api/logout'), 403,
+                'Esta cuenta solo tiene acceso de lectura a Diagnóstico.');
+        }
+
         return $next($request);
     }
 }
