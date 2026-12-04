@@ -11,10 +11,11 @@ class DiagnosticoOperativo
 {
     public const SECCIONES = ['incidencias', 'productos', 'modificadores'];
 
-    public function incidencia(string $origen, string $tipo, string $operacion, ?int $estado = null): void
+    public function incidencia(string $origen, string $tipo, string $operacion, ?int $estado = null, array $detalle = []): void
     {
         $this->registrar('incidencias', [
             'origen' => $origen, 'tipo' => $tipo, 'operacion' => $operacion, 'estado' => $estado,
+            ...($detalle ? ['detalle' => $detalle] : []),
         ]);
 
         if ($tipo === 'servidor' || $tipo === 'interfaz') {
