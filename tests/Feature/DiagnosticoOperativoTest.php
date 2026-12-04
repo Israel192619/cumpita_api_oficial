@@ -54,6 +54,26 @@ class DiagnosticoOperativoTest extends TestCase
         $this->getJson('/api/pos/fallo-prueba')->assertStatus(500);
     }
 
+    public function test_acepta_el_detalle_acotado_y_rechaza_urls_y_mensajes_libres(): void
+    {
+        $this->ingresar('Parrilla');
+        $log = \Mockery::mock(LoggerInterface::class);
+        $detalle = ['clase' => 'tipo', 'dispositivo' => 'tv', 'referencia' => 'chunk-EFGH5678.js:23:41'];
+        $log->shouldReceive('info')->with('diagnostico', [
+            'origen' => 'Parrilla', 'tipo' => 'interfaz', 'operacion' => 'error-de-interfaz', 'estado' => null, 'detalle' => $detalle,
+        ])->once();
+        Log::shouldReceive('channel')->with('diagnostico_incidencias')->once()->andReturn($log);
+        $avisos = \Mockery::mock(DiagnosticoWebPush::class);
+        $avisos->shouldReceive('alertar')->with('Parrilla')->once();
+        $this->instance(DiagnosticoWebPush::class, $avisos);
+
+        $ruta = '/api/diagnostico/incidencias';
+        $incidencia = ['origen' => 'Parrilla', 'operacion' => 'error-de-interfaz'];
+        $this->postJson($ruta, [...$incidencia, 'detalle' => [...$detalle, 'mensaje' => 'dato privado']])->assertUnprocessable();
+        $this->postJson($ruta, [...$incidencia, 'detalle' => [...$detalle, 'referencia' => 'https://example.com/chunk-EFGH5678.js:23:41']])->assertUnprocessable();
+        $this->postJson($ruta, [...$incidencia, 'detalle' => $detalle])->assertNoContent();
+    }
+
     public function test_registra_por_separado_cambios_confirmados_de_producto_y_opcion(): void
     {
         $producto = Producto::create([

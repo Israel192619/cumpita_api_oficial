@@ -28,9 +28,13 @@ class DiagnosticoController extends Controller
         $datos = $request->validate([
             'origen' => ['required', 'in:Caja,Inventario,Cocina,Parrilla,Servicio'],
             'operacion' => ['required', 'in:error-de-interfaz,conexion-perdida'],
+            'detalle' => ['sometimes', 'prohibited_unless:operacion,error-de-interfaz', 'array:clase,dispositivo,referencia'],
+            'detalle.clase' => ['required_with:detalle', 'in:modulo,peticion,tipo,referencia,sintaxis,otra'],
+            'detalle.dispositivo' => ['required_with:detalle', 'in:tv,web'],
+            'detalle.referencia' => ['sometimes', 'string', 'regex:/\A(?:main|chunk|polyfills)-[A-Za-z0-9_-]{6,24}\.js:[1-9][0-9]{0,6}:[1-9][0-9]{0,6}\z/'],
         ]);
         $tipo = $datos['operacion'] === 'error-de-interfaz' ? 'interfaz' : 'conexion';
-        $diagnostico->incidencia($datos['origen'], $tipo, $datos['operacion']);
+        $diagnostico->incidencia($datos['origen'], $tipo, $datos['operacion'], detalle: $datos['detalle'] ?? []);
 
         return response()->json(null, 204);
     }
