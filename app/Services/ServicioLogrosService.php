@@ -2,6 +2,7 @@
 namespace App\Services;
 
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\{Cache, DB};
 
 class ServicioLogrosService
@@ -75,12 +76,14 @@ class ServicioLogrosService
                 ->where('h.datos_nuevo->origen', 'servicio_ficha')
                 ->where('h.datos_nuevo->accion', 'entregar')
                 ->whereIn('h.datos_nuevo->destino_entrega', ['mesa', 'llevar', 'delivery'])
+                ->whereNotExists(fn ($query) => self::buscarReversionPosterior($query, 'h'))
                 ->whereNotExists(function ($query) {
                     $query->selectRaw('1')->from('historial_cambios_orden as previo')
                         ->whereColumn('previo.orden_id', 'h.orden_id')->whereColumn('previo.id', '<', 'h.id')
                         ->whereNull('previo.orden_detalle_id')
                         ->where('previo.datos_nuevo->origen', 'servicio_ficha')
                         ->where('previo.datos_nuevo->accion', 'entregar')
+                        ->whereNotExists(fn ($reversion) => self::buscarReversionPosterior($reversion, 'previo'))
                         ->whereColumn('previo.datos_nuevo->destino_entrega', 'h.datos_nuevo->destino_entrega');
                 })->count();
         });
@@ -110,6 +113,7 @@ class ServicioLogrosService
                         ->where('cierre.user_id', $usuarioId)
                         ->where('cierre.datos_nuevo->origen', 'servicio_ficha')
                         ->where('cierre.datos_nuevo->accion', 'entregar')
+                        ->whereNotExists(fn ($reversion) => self::buscarReversionPosterior($reversion, 'cierre'))
                         ->whereColumn('cierre.datos_nuevo->destino_entrega', 'h.datos_nuevo->destino_entrega');
                 })->count();
             $automaticas = app(ServicioAyudasService::class)->creditos()
@@ -129,6 +133,17 @@ class ServicioLogrosService
             'fichas_cerradas' => (int) $total, 'fichas_ayudadas' => (int) $ayudas,
             'puntos' => $puntos, 'metas' => $metas,
         ];
+    }
+
+    public static function buscarReversionPosterior(Builder $query, string $cierre): void
+    {
+        $query->selectRaw('1')->from('historial_cambios_orden as reversion')
+            ->whereColumn('reversion.orden_id', "$cierre.orden_id")
+            ->whereColumn('reversion.id', '>', "$cierre.id")
+            ->whereNull('reversion.orden_detalle_id')
+            ->where('reversion.datos_nuevo->origen', 'servicio_ficha')
+            ->where('reversion.datos_nuevo->accion', 'deshacer_entrega')
+            ->whereColumn('reversion.datos_nuevo->destino_entrega', "$cierre.datos_nuevo->destino_entrega");
     }
 
     public function invalidar(int $usuarioId, ?string $fecha = null): void

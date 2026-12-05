@@ -91,6 +91,72 @@ class ServicioLogrosTest extends TestCase
   $this->assertSame(4, $this->total($this->a));
   $this->assertSame(10, $producto->fresh()->stock);
  }
+ public function test_deshacer_una_entrega_restaura_solo_esa_ficha_y_permite_cerrarla_de_nuevo(): void
+ {
+  $orden = $this->order(['estado' => 'preparando', 'mesero_id' => null, 'cubiertos_entregados' => false]);
+  $estacion = EstacionTrabajo::firstOrCreate(['codigo' => 'COCINA'], ['nombre' => 'Cocina', 'activa' => true, 'orden' => 1]);
+  $parrilla = EstacionTrabajo::firstOrCreate(['codigo' => 'PARRILLA'], ['nombre' => 'Parrilla', 'activa' => true, 'orden' => 2]);
+  $producto = Producto::create([
+   'nombre' => 'Pollo', 'categoria_id' => Categoria::create(['nombre' => 'Pollos'])->id,
+   'estacion_id' => $estacion->id, 'precio' => 25, 'maneja_stock' => true, 'stock' => 10,
+  ]);
+  $pescado = Producto::create([
+   'nombre' => 'Pescado', 'categoria_id' => Categoria::create(['nombre' => 'Pescados'])->id,
+   'estacion_id' => $parrilla->id, 'precio' => 25, 'maneja_stock' => false,
+  ]);
+  $detalles = [];
+  foreach (['mesa' => $this->a, 'llevar' => $this->b] as $destino => $mesero) {
+   OrdenServicioAsignacion::create(['orden_id' => $orden->id, 'destino_entrega' => $destino, 'mesero_id' => $mesero->id]);
+   $detalles[$destino] = OrdenDetalle::create([
+    'orden_id' => $orden->id, 'producto_id' => $producto->id, 'estacion_id' => $estacion->id,
+    'cantidad' => 1, 'precio_unitario' => 25, 'destino_entrega' => $destino, 'estado_cocina' => 'pendiente',
+   ]);
+   OrdenDetalle::create([
+    'orden_id' => $orden->id, 'producto_id' => $pescado->id, 'estacion_id' => $parrilla->id,
+    'cantidad' => 1, 'precio_unitario' => 25, 'destino_entrega' => $destino, 'estado_cocina' => 'pendiente',
+   ]);
+  }
+  $base = '/api/servicio/fichas/'.$orden->id.'/';
+  $tokenA = JWTAuth::fromUser($this->a);
+  $tokenB = JWTAuth::fromUser($this->b);
+  $this->withToken($tokenA)->postJson($base.'entregar-completa', ['destino_entrega' => 'mesa'])->assertOk();
+  $cierre = $this->getJson('/api/servicio/fichas')->assertOk()->json('mis_entregadas.0.cierre_entrega_id');
+  $this->assertNotNull($cierre);
+  $this->withToken($tokenB)->postJson($base.'entregar-completa', ['destino_entrega' => 'llevar'])->assertOk();
+  $this->assertSame('entregado', $orden->fresh()->estado);
+
+  $datos = ['destino_entrega' => 'mesa', 'cierre_entrega_id' => $cierre];
+  $this->postJson($base.'deshacer-entrega', $datos)->assertForbidden();
+  $this->assertSame(1, $this->total($this->a));
+  $this->withToken($tokenA)->postJson($base.'deshacer-entrega', $datos)->assertOk();
+  $this->assertSame('preparando', $orden->fresh()->estado);
+  $this->assertNull($orden->fresh()->entregada_en);
+  $this->assertFalse((bool) $orden->fresh()->cubiertos_entregados);
+  $this->assertSame('pendiente', $detalles['mesa']->fresh()->estadosEstacion()->firstOrFail()->estado);
+  $this->assertSame('servido', $detalles['llevar']->fresh()->estado_cocina);
+  $this->getJson('/api/servicio/fichas')->assertOk()
+   ->assertJsonPath('mis_fichas.0.destino_entrega', 'mesa')->assertJsonCount(0, 'mis_entregadas');
+  $this->assertSame(0, $this->total($this->a));
+  $this->assertSame(1, $this->total($this->b));
+
+  $admin = User::factory()->create(['role_id' => Role::create(['nombre' => 'Administrador'])->id]);
+  $this->withToken(JWTAuth::fromUser($admin));
+  foreach (['COCINA', 'PARRILLA'] as $codigo) {
+   $tablero = collect($this->getJson('/api/kds/pedidos?estacion='.$codigo)->assertOk()->json('ordenes'))->keyBy('sufijo_ficha');
+   $this->assertTrue($tablero['A']['detalles'][0]['entrega_deshecha']);
+   $this->assertSame('pendiente', $tablero['A']['detalles'][0]['estado_cocina']);
+   $this->assertArrayNotHasKey('entrega_deshecha', $tablero['B']['detalles'][0]);
+   $this->assertSame('servido', $tablero['B']['detalles'][0]['estado_cocina']);
+  }
+
+  $this->withToken($tokenA)->postJson($base.'entregar-completa', ['destino_entrega' => 'mesa'])->assertOk();
+  $this->assertSame('entregado', $orden->fresh()->estado);
+  $this->postJson($base.'deshacer-entrega', $datos)->assertConflict();
+  $this->assertSame(1, $this->total($this->a));
+  $this->assertSame(10, $producto->fresh()->stock);
+  $this->assertDatabaseCount('pagos_ordenes', 0);
+ }
+
  public function test_dos_meseros_pueden_confirmar_sus_fichas_a_y_b_aunque_ambos_hayan_marcado_los_productos(): void
  {
   $orden = $this->order(['estado' => 'listo', 'mesero_id' => null, 'cubiertos_entregados' => false]);
