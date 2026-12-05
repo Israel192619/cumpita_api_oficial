@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Events\OrdenCocinaActualizadaEvent;
 use App\Models\EstacionTrabajo;
+use App\Models\HistorialCambioOrden;
 use App\Models\Orden;
 use App\Models\OrdenDetalle;
 use App\Models\OrdenDetalleEstacion;
@@ -88,8 +89,22 @@ class CocinaController extends Controller
         $detalles = new \Illuminate\Database\Eloquent\Collection($ordenes->pluck('detalles')->flatten()->all());
         $detalles->load('estadosEstacion.estacion:id,nombre,codigo');
 
+        // Solo el último movimiento de entrega por destino puede marcar una ficha reabierta.
+        $reabiertosPorOrden = HistorialCambioOrden::query()
+            ->whereIn('orden_id', $ordenes->modelKeys())
+            ->whereNull('orden_detalle_id')
+            ->where('datos_nuevo->origen', 'servicio_ficha')
+            ->whereIn('datos_nuevo->accion', ['entregar', 'deshacer_entrega'])
+            ->orderByDesc('id')->get(['orden_id', 'datos_nuevo'])
+            ->groupBy('orden_id')->map(fn ($movimientos) => array_fill_keys(
+                $movimientos->unique('datos_nuevo.destino_entrega')
+                    ->where('datos_nuevo.accion', 'deshacer_entrega')
+                    ->pluck('datos_nuevo.detalle_ids_reabiertos')->filter()->flatten()->all(),
+                true,
+            ));
+
         $ordenes = $ordenes
-            ->map(fn (Orden $orden) => $this->proyectarOrden($orden, $estacion->id, $activos))
+            ->map(fn (Orden $orden) => $this->proyectarOrden($orden, $estacion->id, $activos, $reabiertosPorOrden->get($orden->id, [])))
             ->filter(fn (array $orden) => count($orden['detalles']) > 0)
             ->values();
 
@@ -392,12 +407,12 @@ class CocinaController extends Controller
             ->orderBy('orden')->get(['id', 'nombre', 'codigo']);
     }
 
-    private function proyectarOrden(Orden $orden, int $estacionId, array $activos): array
+    private function proyectarOrden(Orden $orden, int $estacionId, array $activos, array $reabiertos = []): array
     {
         $data = $orden->toArray();
         $data['observaciones'] = $orden->comentarioGeneral();
         $data['es_mixta'] = $this->esMixta($orden);
-        $data['detalles'] = $orden->detalles->map(function (OrdenDetalle $detalle) use ($estacionId, $activos) {
+        $data['detalles'] = $orden->detalles->map(function (OrdenDetalle $detalle) use ($estacionId, $activos, $reabiertos) {
             $estado = $detalle->estadosEstacion->firstWhere('estacion_id', $estacionId);
             if (!$estado || !in_array($estado->estado, $activos, true)) return null;
             $bloqueado = false;
@@ -408,6 +423,9 @@ class CocinaController extends Controller
             $detalleData = $detalle->toArray();
             $detalleData['combinacion_nombre'] = $detalle->combinacion?->nombre ?? $detalle->combinacion_nombre;
             $detalleData['estado_cocina'] = $estado->estado;
+            if (isset($reabiertos[$detalle->id])) {
+                $detalleData['entrega_deshecha'] = true;
+            }
             $detalleData['estado_estacion_id'] = $estado->id;
             $detalleData['incluye_producto'] = (int) $detalle->estacion_id === $estacionId;
             $detalleData['bloqueado'] = $bloqueado;

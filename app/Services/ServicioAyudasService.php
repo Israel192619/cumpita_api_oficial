@@ -122,6 +122,7 @@ class ServicioAyudasService
                     ->whereColumn('cierre.user_id', 'h.user_id')
                     ->where('cierre.datos_nuevo->origen', 'servicio_ficha')
                     ->where('cierre.datos_nuevo->accion', 'entregar')
+                    ->whereNotExists(fn ($reversion) => ServicioLogrosService::buscarReversionPosterior($reversion, 'cierre'))
                     ->whereColumn('cierre.datos_nuevo->destino_entrega', 'h.datos_nuevo->destino_entrega');
             })
             ->whereExists(function ($query) {
