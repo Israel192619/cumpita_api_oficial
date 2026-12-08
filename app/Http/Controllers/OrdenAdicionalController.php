@@ -20,6 +20,7 @@ use App\Events\ReservaStockActualizadaEvent;
 use App\Events\StockActualizadoEvent;
 use App\Services\KdsEstacionService;
 use App\Services\CosteoProductoService;
+use App\Services\OrdenDestinoService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -78,6 +79,8 @@ class OrdenAdicionalController extends Controller
         $resultado = DB::transaction(function () use ($request, $orden, $kds, $usuarioId) {
             $orden = Orden::lockForUpdate()->findOrFail($orden->id);
             $this->asegurarModificable($orden);
+            $destinos = app(OrdenDestinoService::class);
+            $destinosAnteriores = $destinos->destinosActuales($orden);
 
             $producto = Producto::with(['estacion', 'opciones.modificador', 'configuracionesModificador'])->lockForUpdate()
                 ->findOrFail($request->integer('producto_id'));
@@ -184,7 +187,7 @@ class OrdenAdicionalController extends Controller
                 'estado_pago' => $pagado <= 0 ? 'pendiente' : ($pagado < $total ? 'parcial' : 'completado'),
             ]);
 
-            app(\App\Services\OrdenDestinoService::class)->sincronizar($orden);
+            $destinos->sincronizar($orden, $destinosAnteriores);
 
             if ($sesionReserva) {
                 ReservaStock::where('sesion_id', $sesionReserva)->delete();
