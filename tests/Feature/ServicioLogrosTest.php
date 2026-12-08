@@ -489,4 +489,28 @@ class ServicioLogrosTest extends TestCase
   $this->travelTo($inicio->addDay());
   $this->assertSame(['Wilson'], array_column($service->resumen($this->a->id, $actual)['metas'], 'nombre'));
  }
+
+ public function test_rotacion_semanal_reemplaza_solo_las_primeras_cinco_metas(): void
+ {
+  $inicio = now()->setDate(2026, 12, 10)->startOfDay();
+  $this->travelTo($inicio);
+  $ayer = $inicio->copy()->subDay()->toDateString();
+  $hoy = $inicio->toDateString();
+  for ($i = 0; $i < 25; $i++) {
+   $this->close($this->order(), $this->a, 'mesa', $ayer.' 23:59:59');
+  }
+
+  $service = app(ServicioLogrosService::class);
+  $historial = $service->resumen($this->a->id, $ayer);
+  $actual = $service->resumen($this->a->id, $hoy);
+  $this->assertSame(25.0, $historial['puntos']);
+  $this->assertSame('El neuralizador', $historial['metas'][4]['nombre']);
+  $this->assertSame(0.0, $actual['puntos']);
+  $this->assertSame(range(5, 45, 5), array_column($actual['metas'], 'cantidad'));
+  $this->assertSame([
+   'El látigo de Indiana Jones', 'El paraguas volador de Mary Poppins', 'El Sombrero Seleccionador',
+   'La kryptonita de Superman', 'La máscara de Stanley',
+  ], array_column(array_slice($actual['metas'], 0, 5), 'nombre'));
+  $this->assertSame(array_slice(ServicioLogrosService::METAS_CINE, 5), array_slice($actual['metas'], 5));
+ }
 }
