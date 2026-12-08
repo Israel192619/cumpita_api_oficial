@@ -231,6 +231,7 @@ class CocinaController extends Controller
             return [
                 'orden' => $orden->fresh(), 'detalle' => $detalle,
                 'estado' => $estado->fresh('estacion:id,nombre,codigo'),
+                'preparacion' => $kds->preparacionServicio($detalle->withoutRelations()->load('estadosEstacion.estacion:id,codigo')),
                 'orden_estado' => $orden->estado, 'orden_id' => $orden->id,
             ];
         });
@@ -241,8 +242,9 @@ class CocinaController extends Controller
             'id' => (int) $resultado['detalle']->id,
             'listo' => $resultado['detalle']->estado_cocina === 'servido',
             'servido' => $resultado['detalle']->estado_cocina === 'servido',
+            'preparacion' => $resultado['preparacion'],
         ]]));
-        unset($resultado['orden']);
+        unset($resultado['orden'], $resultado['preparacion']);
         return response()->json($resultado);
     }
 
@@ -321,12 +323,14 @@ class CocinaController extends Controller
                 $orden->update(['estado' => $pendiente ? 'preparando' : 'listo']);
             }
 
+            $detalles->load('estadosEstacion.estacion:id,codigo');
             return [
                 'detalle_ids' => $detalles->pluck('id')->map(fn ($id) => (int) $id)->values()->all(),
                 'estados_detalles' => $detalles->groupBy('orden_id')->map(fn ($items) => $items->map(fn ($detalle) => [
                     'id' => (int) $detalle->id,
                     'listo' => $detalle->estado_cocina === 'servido',
                     'servido' => $detalle->estado_cocina === 'servido',
+                    'preparacion' => $kds->preparacionServicio($detalle),
                 ])->values()->all()),
                 'ordenes' => $ordenes->map(fn ($orden) => $orden->fresh())->values(),
             ];

@@ -65,11 +65,11 @@ class ServicioController extends Controller
 
         $ordenes = (clone $base)->get();
         $kds->sincronizar($ordenes->pluck('detalles')->flatten());
-        $ordenes->load('detalles.combinacion.opciones.modificador', 'detalles.estadosEstacion');
+        $ordenes->load('detalles.combinacion.opciones.modificador', 'detalles.estadosEstacion.estacion:id,codigo');
 
         $entregadas = Orden::with([
                 'mesa:id,numero', 'cliente', 'detalles.producto:id,nombre,categoria_id,imagen', 'detalles.producto.categoria:id,nombre,parent_id', 'detalles.producto.categoria.parent:id,nombre',
-                'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,nombre,color_fondo,estacion_id', 'detalles.combinacion.opciones.modificador', 'detalles.estadosEstacion', 'detalles.historialCambios.user:id,name',
+                'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,nombre,color_fondo,estacion_id', 'detalles.combinacion.opciones.modificador', 'detalles.estadosEstacion.estacion:id,codigo', 'detalles.historialCambios.user:id,name',
                 'historialCambios',
                 'mesero:id,name', 'asignacionesServicio.mesero:id,name',
                 'pagos:id,id_orden,monto_pagado', 'deliveryCambioPreparadoPor:id,name',
@@ -320,7 +320,7 @@ class ServicioController extends Controller
     public function desconfirmarDetalle(OrdenDetalle $detalle, KdsEstacionService $kds)
     {
         $mesero = $this->meseroServicio();
-        [$orden, $listo] = DB::transaction(function () use ($detalle, $mesero, $kds) {
+        [$orden, $listo, $preparacion] = DB::transaction(function () use ($detalle, $mesero, $kds) {
             $orden = Orden::lockForUpdate()->findOrFail($detalle->orden_id);
             $this->asegurarOrdenOperativa($orden);
             abort_if(in_array($orden->estado, ['entregado', 'cancelado'], true), 422, 'La ficha ya está cerrada.');
@@ -329,13 +329,13 @@ class ServicioController extends Controller
             abort_unless($colaboracion->estado($detalle)['entregado_por_id'], 409, 'Este producto ya está pendiente.');
 
             $this->restaurarDetalleEntregado($detalle, $mesero->id, $kds);
-            $detalle->load('estadosEstacion');
+            $detalle->load('estadosEstacion.estacion:id,codigo');
             $listo = $detalle->estadosEstacion->isNotEmpty()
                 && $detalle->estadosEstacion->every(fn ($estado) => in_array($estado->estado, self::ESTADOS_LISTOS, true));
             if ($orden->estado === 'listo' && !$listo) {
                 $orden->update(['estado' => 'preparando']);
             }
-            return [$orden, $listo];
+            return [$orden, $listo, $kds->preparacionServicio($detalle)];
         });
 
         $this->notificarTrasRespuesta($orden, 'colaboracion');
@@ -344,6 +344,7 @@ class ServicioController extends Controller
             'detalle_id' => $detalle->id,
             'listo' => $listo,
             'servido' => false,
+            'preparacion' => $preparacion,
         ]);
     }
 
@@ -851,8 +852,9 @@ class ServicioController extends Controller
             : null;
         $meseroId = $esMixta ? $asignacion?->mesero_id : $orden->mesero_id;
         $meseroNombre = $esMixta ? $asignacion?->mesero?->name : $orden->mesero?->name;
+        $kds = app(KdsEstacionService::class);
         $detalles = $orden->detalles->filter(fn ($detalle) => ($detalle->destino_entrega
-            ?? $this->destinoPredeterminado($orden)) === $destino)->map(function ($detalle) {
+            ?? $this->destinoPredeterminado($orden)) === $destino)->map(function ($detalle) use ($kds) {
             $listo = $detalle->estadosEstacion->isNotEmpty()
                 && $detalle->estadosEstacion->every(fn ($estado) => in_array($estado->estado, self::ESTADOS_LISTOS, true));
             return [
@@ -860,7 +862,7 @@ class ServicioController extends Controller
                 'producto_id' => $detalle->producto_id, 'imagen_url' => $detalle->producto?->imagen_url,
                 'categoria' => $detalle->producto?->categoria?->parent?->nombre ?? $detalle->producto?->categoria?->nombre ?? 'Sin categoría',
                 'precio_unitario' => (float) $detalle->precio_unitario,
-                'nota' => $detalle->nota, 'listo' => $listo,
+                'nota' => $detalle->nota, 'listo' => $listo, 'preparacion' => $kds->preparacionServicio($detalle),
                 ...app(ServicioColaboracionService::class)->estado($detalle),
                 'opciones' => $detalle->opciones->pluck('modificadorOpcion.nombre')->filter()->values(),
                 'opciones_resumen' => app(\App\Services\ServicioGuarnicionesService::class)->resumir($detalle),
@@ -1254,7 +1256,7 @@ class ServicioController extends Controller
                 $orden->load([
                     'mesa:id,numero', 'cliente', 'detalles.producto:id,nombre,categoria_id,imagen', 'detalles.producto.categoria:id,nombre,parent_id', 'detalles.producto.categoria.parent:id,nombre',
                     'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,nombre,color_fondo,estacion_id',
-                    'detalles.combinacion.opciones.modificador', 'detalles.estadosEstacion', 'detalles.historialCambios.user:id,name',
+                    'detalles.combinacion.opciones.modificador', 'detalles.estadosEstacion.estacion:id,codigo', 'detalles.historialCambios.user:id,name',
                     'mesero:id,name',
                     'asignacionesServicio.mesero:id,name',
                     'pagos:id,id_orden,monto_pagado', 'deliveryCambioPreparadoPor:id,name',
