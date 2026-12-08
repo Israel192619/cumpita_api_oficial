@@ -52,12 +52,34 @@ class ServicioLogrosService
         ['cantidad' => 45, 'nombre' => 'La lámpara del Genio', 'material' => 'La lámpara del Genio'],
     ];
 
+    private const ROTACIONES_CINE = [
+        '2026-12-10' => [
+            5 => 'El látigo de Indiana Jones',
+            10 => 'El paraguas volador de Mary Poppins',
+            15 => 'El Sombrero Seleccionador',
+            20 => 'La kryptonita de Superman',
+            25 => 'La Máscara',
+        ],
+    ];
+
     public static function metasParaFecha(string $fecha): array
     {
         if ($fecha < self::HABILITADO_DESDE) return [];
         if ($fecha < self::ROTACION_DESDE) return self::METAS_ANTERIORES;
         if ($fecha < self::CINE_DESDE) return self::METAS;
-        return self::METAS_CINE;
+
+        $rotaciones = self::ROTACIONES_CINE;
+        ksort($rotaciones);
+        $nombres = [];
+        foreach ($rotaciones as $desde => $reemplazos) {
+            if ($desde > $fecha) break;
+            $nombres = array_replace($nombres, $reemplazos);
+        }
+
+        return array_map(static function (array $meta) use ($nombres): array {
+            $nombre = $nombres[$meta['cantidad']] ?? null;
+            return $nombre === null ? $meta : [...$meta, 'nombre' => $nombre, 'material' => $nombre];
+        }, self::METAS_CINE);
     }
 
     public function resumen(int $usuarioId, string $fecha): array
