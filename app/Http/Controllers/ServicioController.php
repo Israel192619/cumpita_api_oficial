@@ -926,6 +926,8 @@ class ServicioController extends Controller
             'hora' => ($orden->fecha_orden ?? $orden->created_at)?->format('H:i'),
             'tiempo_espera_minutos' => (int) ($orden->fecha_orden ?? $orden->created_at)?->diffInMinutes(now()),
             'mesero' => $meseroNombre, 'mesero_id' => $meseroId, 'estado' => $grupoEntregado ? 'entregado' : $orden->estado, 'detalles' => $detalles,
+            'cambios' => $grupoEntregado ? [] : app(\App\Services\ServicioCambiosFichaService::class)
+                ->paraDestino($orden, $destino, $esMixta ? null : $this->destinoPredeterminado($orden)),
             'apoyo_por_id' => $apoyoPorId,
             'apoyo_por' => $apoyoPor,
             'apoyo_hasta' => $apoyoHasta,
@@ -1257,7 +1259,7 @@ class ServicioController extends Controller
                     'mesa:id,numero', 'cliente', 'detalles.producto:id,nombre,categoria_id,imagen', 'detalles.producto.categoria:id,nombre,parent_id', 'detalles.producto.categoria.parent:id,nombre',
                     'detalles.opciones.modificadorOpcion:id,nombre,modificador_id', 'detalles.opciones.modificadorOpcion.modificador:id,nombre,color_fondo,estacion_id',
                     'detalles.combinacion.opciones.modificador', 'detalles.estadosEstacion.estacion:id,codigo', 'detalles.historialCambios.user:id,name',
-                    'mesero:id,name',
+                    'mesero:id,name', 'historialCambios',
                     'asignacionesServicio.mesero:id,name',
                     'pagos:id,id_orden,monto_pagado', 'deliveryCambioPreparadoPor:id,name',
                 ]);

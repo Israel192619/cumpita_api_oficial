@@ -435,6 +435,29 @@ class ServicioLogrosTest extends TestCase
   $this->assertTrue($s->estado($d)['servido']);
  }
 
+ public function test_aviso_de_edicion_conserva_el_antes_y_despues_del_destino_correcto(): void
+ {
+  $orden = $this->order(['estado' => 'preparando']);
+  $producto = Producto::create(['nombre' => 'Pescado', 'categoria_id' => Categoria::create(['nombre' => 'Pescados'])->id, 'precio' => 50]);
+  foreach (['mesa', 'llevar'] as $destino) {
+   OrdenDetalle::create(['orden_id' => $orden->id, 'producto_id' => $producto->id, 'cantidad' => 1,
+    'precio_unitario' => 50, 'estado_cocina' => 'pendiente', 'destino_entrega' => $destino]);
+  }
+  $cambio = HistorialCambioOrden::create([
+   'orden_id' => $orden->id, 'user_id' => $this->b->id, 'tipo_cambio' => 'detalle_modificado',
+   'datos_anterior' => ['destino_entrega' => 'llevar', 'producto_nombre' => 'Pescado', 'cantidad' => 1, 'modificadores' => ['Arroz']],
+   'datos_nuevo' => ['destino_entrega' => 'llevar', 'producto_nombre' => 'Pescado', 'cantidad' => 2, 'modificadores' => ['Yuca']],
+  ]);
+  $tablero = $this->withToken(JWTAuth::fromUser($this->a))->getJson('/api/servicio/fichas')->assertOk()->json();
+  $fichas = collect($tablero['todas_fichas'])->keyBy('destino_entrega');
+  $this->assertSame([], $fichas['mesa']['cambios']);
+  $this->assertSame($cambio->id, $fichas['llevar']['cambios'][0]['id']);
+  $this->assertSame(1, $fichas['llevar']['cambios'][0]['antes']['cantidad']);
+  $this->assertSame(['Arroz'], $fichas['llevar']['cambios'][0]['antes']['opciones']);
+  $this->assertSame(2, $fichas['llevar']['cambios'][0]['despues']['cantidad']);
+  $this->assertSame(['Yuca'], $fichas['llevar']['cambios'][0]['despues']['opciones']);
+ }
+
  public function test_servicio_recibe_el_estado_de_cada_estacion_en_el_tablero_y_por_reverb(): void
  {
   $admin = User::factory()->create(['role_id' => Role::create(['nombre' => 'Administrador'])->id]);

@@ -1289,7 +1289,7 @@ class OrdenController extends Controller
                         (int) $datosAnterior['cantidad'],
                         $cantidadNueva,
                         $datosAnterior,
-                        $this->datosDetalle($detalle),
+                        $this->datosDetalle($detalle->load(['producto', 'estacion', 'opciones.modificadorOpcion'])),
                         $usuarioId,
                         $historialIds,
                     );

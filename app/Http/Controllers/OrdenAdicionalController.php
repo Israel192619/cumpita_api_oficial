@@ -361,6 +361,7 @@ class OrdenAdicionalController extends Controller
             'producto_nombre' => $detalle->producto?->nombre, 'estacion_id' => $detalle->estacion_id,
             'estacion_nombre' => $detalle->estacion?->nombre, 'cantidad' => 1,
             'precio_unitario' => (float) $detalle->precio_unitario, 'nota' => $detalle->nota,
+            'destino_entrega' => $detalle->destino_entrega,
             'modificadores' => $detalle->opciones->map(fn ($opcion) => [
                 'opcion_id' => $opcion->modificador_opcion_id,
                 'nombre' => $opcion->modificadorOpcion?->nombre,
