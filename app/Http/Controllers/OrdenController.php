@@ -1289,7 +1289,7 @@ class OrdenController extends Controller
                         (int) $datosAnterior['cantidad'],
                         $cantidadNueva,
                         $datosAnterior,
-                        $this->datosDetalle($detalle),
+                        $this->datosDetalle($detalle->load(['producto', 'estacion', 'opciones.modificadorOpcion.modificador'])),
                         $usuarioId,
                         $historialIds,
                     );
@@ -1563,7 +1563,7 @@ class OrdenController extends Controller
 
     private function datosDetalle(OrdenDetalle $detalle): array
     {
-        $detalle->loadMissing(['producto', 'estacion', 'opciones.modificadorOpcion']);
+        $detalle->loadMissing(['producto', 'estacion', 'opciones.modificadorOpcion.modificador']);
 
         return [
             'detalle_id' => $detalle->id,
@@ -1572,6 +1572,7 @@ class OrdenController extends Controller
             'combinacion_id' => $detalle->producto_combinacion_id,
             'combinacion_nombre' => $detalle->combinacion_nombre,
             'estacion_id' => $detalle->estacion_id,
+            'estaciones_ids' => app(\App\Services\KdsEstacionService::class)->idsEstacionesDetalle($detalle)->all(),
             'estacion_nombre' => $detalle->estacion?->nombre,
             'cantidad' => (int) $detalle->cantidad,
             'precio_unitario' => (float) $detalle->precio_unitario,

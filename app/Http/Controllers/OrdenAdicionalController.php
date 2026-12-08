@@ -360,7 +360,9 @@ class OrdenAdicionalController extends Controller
         return ['detalle_id' => $detalle->id, 'producto_id' => $detalle->producto_id,
             'producto_nombre' => $detalle->producto?->nombre, 'estacion_id' => $detalle->estacion_id,
             'estacion_nombre' => $detalle->estacion?->nombre, 'cantidad' => 1,
+            'estaciones_ids' => app(KdsEstacionService::class)->idsEstacionesDetalle($detalle)->all(),
             'precio_unitario' => (float) $detalle->precio_unitario, 'nota' => $detalle->nota,
+            'destino_entrega' => $detalle->destino_entrega,
             'modificadores' => $detalle->opciones->map(fn ($opcion) => [
                 'opcion_id' => $opcion->modificador_opcion_id,
                 'nombre' => $opcion->modificadorOpcion?->nombre,

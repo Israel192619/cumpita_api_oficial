@@ -434,6 +434,81 @@ class ServicioLogrosTest extends TestCase
   $s->registrar($d,$this->b->id,'entregar');
   $this->assertTrue($s->estado($d)['servido']);
  }
+
+ public function test_aviso_de_edicion_conserva_el_antes_y_despues_del_destino_correcto(): void
+ {
+  $orden = $this->order(['estado' => 'preparando']);
+  $cocina = EstacionTrabajo::create(['codigo' => 'COCINA', 'nombre' => 'Cocina', 'activa' => true]);
+  $parrilla = EstacionTrabajo::create(['codigo' => 'PARRILLA', 'nombre' => 'Parrilla', 'activa' => true]);
+  $producto = Producto::create(['nombre' => 'Pescado', 'categoria_id' => Categoria::create(['nombre' => 'Pescados'])->id, 'precio' => 50]);
+  foreach (['mesa', 'llevar'] as $destino) {
+   OrdenDetalle::create(['orden_id' => $orden->id, 'producto_id' => $producto->id, 'cantidad' => 1,
+    'estacion_id' => $parrilla->id, 'precio_unitario' => 50, 'estado_cocina' => 'pendiente', 'destino_entrega' => $destino]);
+  }
+  $cambio = HistorialCambioOrden::create([
+   'orden_id' => $orden->id, 'user_id' => $this->b->id, 'tipo_cambio' => 'detalle_modificado',
+   'datos_anterior' => ['destino_entrega' => 'llevar', 'estaciones_ids' => [$parrilla->id], 'producto_nombre' => 'Pescado', 'cantidad' => 1, 'modificadores' => ['Arroz']],
+   'datos_nuevo' => ['destino_entrega' => 'llevar', 'estaciones_ids' => [$parrilla->id], 'producto_nombre' => 'Pescado', 'cantidad' => 2, 'modificadores' => ['Yuca']],
+  ]);
+  $tablero = $this->withToken(JWTAuth::fromUser($this->a))->getJson('/api/servicio/fichas')->assertOk()->json();
+  $fichas = collect($tablero['todas_fichas'])->keyBy('destino_entrega');
+  $this->assertSame([], $fichas['mesa']['cambios']);
+  $this->assertSame($cambio->id, $fichas['llevar']['cambios'][0]['id']);
+  $this->assertSame(1, $fichas['llevar']['cambios'][0]['antes']['cantidad']);
+  $this->assertSame(['Arroz'], $fichas['llevar']['cambios'][0]['antes']['opciones']);
+  $this->assertSame(2, $fichas['llevar']['cambios'][0]['despues']['cantidad']);
+  $this->assertSame(['Yuca'], $fichas['llevar']['cambios'][0]['despues']['opciones']);
+  $orden->load('historialCambios');
+  $avisos = app(\App\Services\ServicioCambiosFichaService::class);
+  $this->assertSame([], $avisos->paraDestino($orden, 'llevar', null, $cocina->id));
+  $this->assertSame($fichas['llevar']['cambios'], $avisos->paraDestino($orden, 'llevar', null, $parrilla->id));
+  $admin = User::factory()->create(['role_id' => Role::create(['nombre' => 'Administrador'])->id]);
+  $kds = $this->withToken(JWTAuth::fromUser($admin))->getJson('/api/kds/pedidos?estacion=PARRILLA')->assertOk()->json('ordenes');
+  $fichasKds = collect($kds)->keyBy('destino_entrega');
+  $this->assertSame([], $fichasKds['mesa']['cambios']);
+  $this->assertSame($fichas['llevar']['cambios'], $fichasKds['llevar']['cambios']);
+ }
+
+ public function test_servicio_recibe_el_estado_de_cada_estacion_en_el_tablero_y_por_reverb(): void
+ {
+  $admin = User::factory()->create(['role_id' => Role::create(['nombre' => 'Administrador'])->id]);
+  $cocina = EstacionTrabajo::create(['codigo' => 'COCINA', 'nombre' => 'Cocina', 'activa' => true]);
+  $parrilla = EstacionTrabajo::create(['codigo' => 'PARRILLA', 'nombre' => 'Parrilla', 'activa' => true]);
+  $producto = Producto::create([
+   'nombre' => 'Pescado', 'categoria_id' => Categoria::create(['nombre' => 'Pescados'])->id,
+   'estacion_id' => $parrilla->id, 'precio' => 50, 'activo' => true,
+  ]);
+  $modificador = \App\Models\Modificador::create(['nombre' => 'Guarnición', 'tipo' => 'unico', 'activo' => true, 'estacion_id' => $cocina->id]);
+  $opcion = \App\Models\ModificadorOpcion::create(['modificador_id' => $modificador->id, 'nombre' => 'Arroz', 'precio_extra' => 0, 'activo' => true]);
+  $orden = $this->order(['estado' => 'preparando']);
+  $detalle = OrdenDetalle::create([
+   'orden_id' => $orden->id, 'producto_id' => $producto->id, 'estacion_id' => $parrilla->id,
+   'cantidad' => 1, 'precio_unitario' => 50, 'estado_cocina' => 'pendiente', 'destino_entrega' => 'mesa',
+  ]);
+  $detalle->opciones()->create(['modificador_opcion_id' => $opcion->id, 'precio_extra' => 0]);
+
+  $this->withToken(JWTAuth::fromUser($admin))->patchJson('/api/kds/detalles/'.$detalle->id, [
+   'estacion_id' => $parrilla->id, 'estado_cocina' => 'servido',
+  ])->assertOk();
+  Event::assertDispatched(\App\Events\OrdenCocinaActualizadaEvent::class, fn ($evento) =>
+   $evento->ordenId === $orden->id && $evento->detalles[0]['listo'] === false
+    && $evento->detalles[0]['preparacion'] === ['cocina' => false, 'parrilla' => true]);
+  $this->withToken(JWTAuth::fromUser($this->a))->getJson('/api/servicio/fichas')->assertOk()
+   ->assertJsonPath('mis_fichas.0.detalles.0.preparacion', ['cocina' => false, 'parrilla' => true])
+   ->assertJsonPath('mis_fichas.0.detalles.0.servido', false);
+
+  $this->withToken(JWTAuth::fromUser($admin))->patchJson('/api/kds/detalles', [
+   'ids' => [$detalle->id], 'estacion_id' => $cocina->id, 'estado_cocina' => 'servido',
+  ])->assertOk();
+  Event::assertDispatched(\App\Events\OrdenCocinaActualizadaEvent::class, fn ($evento) =>
+   $evento->ordenId === $orden->id && $evento->detalles[0]['listo'] === true
+    && $evento->detalles[0]['preparacion'] === ['cocina' => true, 'parrilla' => true]);
+  $this->withToken(JWTAuth::fromUser($this->a))->getJson('/api/servicio/fichas')->assertOk()
+   ->assertJsonPath('mis_fichas.0.detalles.0.preparacion', ['cocina' => true, 'parrilla' => true])
+   ->assertJsonPath('mis_fichas.0.detalles.0.listo', true)
+   ->assertJsonPath('mis_fichas.0.detalles.0.servido', false)
+   ->assertJsonPath('logros.puntos', 0);
+ }
  public function test_check_ayuda_sincroniza_cocina_y_parrilla_y_desmarcar_restaura_ambas(): void {
   $c=EstacionTrabajo::create(['codigo'=>'COCINA','nombre'=>'Cocina','activa'=>true]);$p=EstacionTrabajo::create(['codigo'=>'PARRILLA','nombre'=>'Parrilla','activa'=>true]);
   $producto=Producto::create(['nombre'=>'Pescado','categoria_id'=>Categoria::create(['nombre'=>'Pescados'])->id,'estacion_id'=>$p->id,'precio'=>50,'activo'=>true,'maneja_stock'=>false]);
