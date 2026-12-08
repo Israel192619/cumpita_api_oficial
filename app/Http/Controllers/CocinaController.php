@@ -54,6 +54,7 @@ class CocinaController extends Controller
                 'detalles.estacion', 'detalles.estadosEstacion.estacion:id,nombre,codigo',
                 'detalles.combinacion.opciones.modificador:id,nombre,estacion_id,color_fondo',
                 'detalles.opciones.modificadorOpcion.modificador:id,nombre,estacion_id,color_fondo',
+                'historialCambios' => fn ($query) => $query->whereIn('tipo_cambio', ['detalle_agregado', 'detalle_eliminado', 'detalle_modificado']),
             ])->where('tipo_flujo', 'preorden')->where('estado_preorden', 'programada')->where('estado', '!=', 'cancelado')->whereIn('tipo_orden', $tiposPreordenVentana)->where(fn ($q) => $q->whereNull('estado_solicitud')->orWhere('estado_solicitud', 'aceptada'))
                 ->whereDate('fecha_programada', $fecha)
                 // Si Caja o Servicio aún no la activó y la hora ya pasó, ambas
@@ -69,6 +70,7 @@ class CocinaController extends Controller
             'detalles.estacion', 'detalles.estadosEstacion.estacion:id,nombre,codigo',
             'detalles.combinacion.opciones.modificador:id,nombre,estacion_id,color_fondo',
             'detalles.opciones.modificadorOpcion.modificador:id,nombre,estacion_id,color_fondo',
+            'historialCambios' => fn ($query) => $query->whereIn('tipo_cambio', ['detalle_agregado', 'detalle_eliminado', 'detalle_modificado']),
         ])->operativas()->deFechaOperativa($fecha)
             ->whereIn('estado', ['pendiente', 'preparando', 'listo'])
             ->where(function ($query) use ($estacion, $activos) {
@@ -414,6 +416,7 @@ class CocinaController extends Controller
     private function proyectarOrden(Orden $orden, int $estacionId, array $activos, array $reabiertos = []): array
     {
         $data = $orden->toArray();
+        unset($data['historial_cambios']);
         $data['observaciones'] = $orden->comentarioGeneral();
         $data['es_mixta'] = $this->esMixta($orden);
         $data['detalles'] = $orden->detalles->map(function (OrdenDetalle $detalle) use ($estacionId, $activos, $reabiertos) {
@@ -441,6 +444,11 @@ class CocinaController extends Controller
                 ->values()->toArray();
             return $detalleData;
         })->filter()->values()->all();
+        $avisos = app(\App\Services\ServicioCambiosFichaService::class);
+        $defecto = $data['es_mixta'] ? null : $this->destinoKds(null, $orden->tipo_orden);
+        $data['cambios_por_destino'] = collect($data['detalles'])
+            ->map(fn ($detalle) => $this->destinoKds($detalle['destino_entrega'] ?? null, $orden->tipo_orden))
+            ->unique()->mapWithKeys(fn ($destino) => [$destino => $avisos->paraDestino($orden, $destino, $defecto, $estacionId)]);
         return $data;
     }
 
@@ -485,10 +493,12 @@ class CocinaController extends Controller
                 fn (array $detalle) => $this->destinoKds($detalle['destino_entrega'] ?? null, $orden['tipo_orden'])
             );
             $asignaciones = collect($orden['asignaciones_servicio'])->keyBy('destino_entrega');
-            unset($orden['asignaciones_servicio']);
+            $cambios = $orden['cambios_por_destino'] ?? [];
+            unset($orden['asignaciones_servicio'], $orden['cambios_por_destino']);
 
-            return $grupos->map(function ($detalles, string $destino) use ($orden, $asignaciones) {
+            return $grupos->map(function ($detalles, string $destino) use ($orden, $asignaciones, $cambios) {
                 $ficha = $orden;
+                $ficha['cambios'] = $cambios[$destino] ?? [];
                 $ficha['detalles'] = $detalles->values()->all();
                 $ficha['destino_entrega'] = $destino;
                 $ficha['sufijo_ficha'] = $orden['es_mixta'] ? match ($destino) {

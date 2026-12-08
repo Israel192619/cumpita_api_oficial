@@ -37,13 +37,7 @@ class KdsEstacionService
                 $opcion->modificadorOpcion->load('modificador');
             }
         }
-        $estaciones = collect([$detalle->estacion_id])
-            ->merge($detalle->opciones->map(
-                fn ($opcion) => $opcion->modificadorOpcion?->modificador?->estacion_id
-            ))
-            ->filter()
-            ->map(fn ($id) => (int) $id)
-            ->unique();
+        $estaciones = $this->idsEstacionesDetalle($detalle);
 
         foreach ($estaciones as $estacionId) {
             OrdenDetalleEstacion::firstOrCreate(
@@ -53,6 +47,13 @@ class KdsEstacionService
         }
 
         $detalle->estadosEstacion()->whereNotIn('estacion_id', $estaciones)->delete();
+    }
+
+    public function idsEstacionesDetalle(OrdenDetalle $detalle): Collection
+    {
+        return collect([$detalle->estacion_id])->merge($detalle->opciones->map(
+            fn ($opcion) => $opcion->modificadorOpcion?->modificador?->estacion_id
+        ))->filter()->map(fn ($id) => (int) $id)->unique()->values();
     }
 
     public function sincronizar(Collection $detalles): void
@@ -67,9 +68,7 @@ class KdsEstacionService
         }));
         if ($proyeccionIncompleta) $modelos->load('opciones.modificadorOpcion.modificador');
         foreach ($modelos as $detalle) {
-            $esperadas = collect([$detalle->estacion_id])->merge($detalle->opciones->map(
-                fn ($opcion) => $opcion->modificadorOpcion?->modificador?->estacion_id
-            ))->filter()->map(fn ($id) => (int) $id)->unique()->sort()->values()->all();
+            $esperadas = $this->idsEstacionesDetalle($detalle)->sort()->values()->all();
             if ($detalle->orden?->origen_registro === 'cliente' && $detalle->orden?->estado_solicitud !== 'aceptada') $esperadas = [];
             $actuales = $detalle->estadosEstacion->pluck('estacion_id')->map(fn ($id) => (int) $id)->unique()->sort()->values()->all();
             if ($actuales !== $esperadas) $this->sincronizarDetalle($detalle);
