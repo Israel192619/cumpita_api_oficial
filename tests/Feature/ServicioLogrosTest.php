@@ -509,7 +509,7 @@ class ServicioLogrosTest extends TestCase
   $this->assertSame(range(5, 45, 5), array_column($actual['metas'], 'cantidad'));
   $this->assertSame([
    'El látigo de Indiana Jones', 'El paraguas volador de Mary Poppins', 'El Sombrero Seleccionador',
-   'La kryptonita de Superman', 'La máscara de Stanley',
+   'La kryptonita de Superman', 'La Máscara',
   ], array_column(array_slice($actual['metas'], 0, 5), 'nombre'));
   $this->assertSame(array_slice(ServicioLogrosService::METAS_CINE, 5), array_slice($actual['metas'], 5));
  }

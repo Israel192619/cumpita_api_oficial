@@ -58,7 +58,7 @@ class ServicioLogrosService
             10 => 'El paraguas volador de Mary Poppins',
             15 => 'El Sombrero Seleccionador',
             20 => 'La kryptonita de Superman',
-            25 => 'La máscara de Stanley',
+            25 => 'La Máscara',
         ],
     ];
 
