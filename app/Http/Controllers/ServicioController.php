@@ -13,6 +13,7 @@ use App\Models\OrdenDetalle;
 use App\Models\OrdenDetalleEstacion;
 use App\Models\OrdenServicioAsignacion;
 use App\Services\KdsEstacionService;
+use App\Services\OrdenDestinoService;
 use App\Services\ServicioAsignacionAutomaticaService;
 use App\Services\ServicioColaboracionService;
 use App\Services\ServicioTrabajoWebPushService;
@@ -132,8 +133,14 @@ class ServicioController extends Controller
             $orden = Orden::with(['detalles', 'asignacionesServicio'])->lockForUpdate()->findOrFail($orden->id);
             $this->asegurarOrdenOperativa($orden);
             abort_if(in_array($orden->estado, ['entregado', 'cancelado'], true), 422, 'La ficha ya no está disponible.');
+            $destinosOrden = app(OrdenDestinoService::class);
+            $destinos = $destinosOrden->normalizarDestinos($orden, $orden->detalles->pluck('destino_entrega'));
+            $esMixta = $destinos->count() > 1;
+            if (($esMixta && $orden->mesero_id) || (!$esMixta && $orden->asignacionesServicio->isNotEmpty())) {
+                $destinosOrden->conservarAsignaciones($orden, $destinos);
+            }
             $destino = $this->destinoFichaParaTomar($orden, $destinoSolicitado);
-            if ($this->esPedidoMixto($orden)) {
+            if ($esMixta) {
                 $asignacion = OrdenServicioAsignacion::where('orden_id', $orden->id)
                     ->where('destino_entrega', $destino)->lockForUpdate()->first();
                 abort_if($asignacion && $asignacion->mesero_id !== $mesero->id, 409, 'Otro mesero ya tomó esta ficha.');
@@ -154,8 +161,6 @@ class ServicioController extends Controller
                     'mesero_id' => $mesero->id,
                     'tomada_en' => now(),
                 ]);
-                // El responsable global no representa a ninguna de las dos fichas virtuales.
-                $orden->update(['mesero_id' => null, 'tomada_en' => null]);
                 $activas = OrdenServicioAsignacion::where('mesero_id', $mesero->id)->count();
                 $recomendacion = $activas > self::MAX_FICHAS_POR_MESERO
                     ? 'Recomendación: atiende solo 2 fichas a la vez para trabajar con mayor rapidez.'

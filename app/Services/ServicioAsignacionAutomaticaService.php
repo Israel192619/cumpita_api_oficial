@@ -141,10 +141,14 @@ class ServicioAsignacionAutomaticaService
 
             $asignadas = collect();
             $colaboracion = app(ServicioColaboracionService::class);
+            $destinosOrden = app(OrdenDestinoService::class);
             foreach ($pendientes as $orden) {
-                $destinos = $orden->detalles->pluck('destino_entrega')->unique()->values();
-                if ($destinos->isEmpty()) $destinos = collect([$this->destinoPredeterminado($orden)]);
-                if ($destinos->count() > 1) {
+                $destinos = $destinosOrden->normalizarDestinos($orden, $orden->detalles->pluck('destino_entrega'));
+                $esMixta = $destinos->count() > 1;
+                if (($esMixta && $orden->mesero_id) || (!$esMixta && $orden->asignacionesServicio->isNotEmpty())) {
+                    $destinosOrden->conservarAsignaciones($orden, $destinos);
+                }
+                if ($esMixta) {
                     foreach ($orden->asignacionesServicio as $asignacion) {
                         if (isset($cargas[$asignacion->mesero_id])) $cargas[$asignacion->mesero_id]++;
                     }
@@ -154,15 +158,12 @@ class ServicioAsignacionAutomaticaService
             }
 
             foreach ($pendientes as $orden) {
-                $destinos = $orden->detalles->pluck('destino_entrega')->unique()->values();
-                if ($destinos->isEmpty()) $destinos = collect([$this->destinoPredeterminado($orden)]);
+                $predeterminado = $destinosOrden->destinoPredeterminado($orden);
+                $grupos = $orden->detalles->groupBy(fn ($detalle) => $detalle->destino_entrega ?: $predeterminado);
+                $destinos = $grupos->isEmpty() ? collect([$predeterminado]) : $grupos->keys();
                 $esMixta = $destinos->count() > 1;
-                if ($esMixta && $orden->mesero_id) {
-                    // El campo global antiguo no debe unir las dos fichas virtuales.
-                    $orden->update(['mesero_id' => null, 'tomada_en' => null]);
-                }
                 foreach ($destinos as $destino) {
-                    $detallesGrupo = $orden->detalles->where('destino_entrega', $destino);
+                    $detallesGrupo = $grupos->get($destino, collect());
                     if ($detallesGrupo->isNotEmpty() && $detallesGrupo->every(
                         fn ($detalle) => !empty($colaboracion->estado($detalle)['entregado_por_id'])
                     )) continue;
@@ -218,15 +219,6 @@ class ServicioAsignacionAutomaticaService
     private function clavePausa(int $meseroId): string
     {
         return 'servicio:asignacion:pausa:' . $meseroId;
-    }
-
-    private function destinoPredeterminado(Orden $orden): string
-    {
-        return match ($orden->tipo_orden ?: 'dine-in') {
-            'delivery' => 'delivery',
-            'to-go' => 'llevar',
-            default => 'mesa',
-        };
     }
 
     private function claveOcupado(int $meseroId): string

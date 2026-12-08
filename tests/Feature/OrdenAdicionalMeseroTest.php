@@ -176,6 +176,56 @@ class OrdenAdicionalMeseroTest extends TestCase
         $this->assertEquals(1, $opcion->fresh()->stock);
     }
 
+    public function test_conserva_mesero_y_checks_al_agregar_y_quitar_otro_destino(): void
+    {
+        Event::fake();
+        [$mesero, $orden, $producto] = $this->escenario();
+        $tomada = now()->subMinutes(5)->startOfSecond();
+        $orden->update(['mesero_id' => $mesero->id, 'tomada_en' => $tomada]);
+        $otro = User::factory()->create(['role_id' => $mesero->role_id]);
+        $cajero = User::factory()->create(['role_id' => Role::create(['nombre' => 'Cajero'])->id]);
+        $base = ['orden_id' => $orden->id, 'producto_id' => $producto->id, 'estacion_id' => $producto->estacion_id,
+            'cantidad' => 1, 'precio_unitario' => 40, 'destino_entrega' => 'mesa', 'estado_cocina' => 'pendiente'];
+        $marcado = OrdenDetalle::create($base);
+        $pendiente = OrdenDetalle::create($base);
+        $token = JWTAuth::fromUser($mesero);
+        $this->withToken($token)->patchJson('/api/servicio/detalles/'.$marcado->id.'/confirmar')->assertOk();
+        $this->postJson("/api/servicio/ordenes/{$orden->id}/adicionales", [
+            'producto_id' => $producto->id, 'cantidad' => 1, 'destino_entrega' => 'llevar',
+        ])->assertCreated();
+
+        $this->assertNull($orden->fresh()->mesero_id);
+        $this->assertDatabaseHas('orden_servicio_asignaciones', [
+            'orden_id' => $orden->id, 'destino_entrega' => 'mesa', 'mesero_id' => $mesero->id,
+            'tomada_en' => $tomada->toDateTimeString(),
+        ]);
+        $this->withToken(JWTAuth::fromUser($otro))->getJson('/api/servicio/fichas')->assertOk()
+            ->assertJsonCount(1, 'mis_fichas')->assertJsonPath('mis_fichas.0.destino_entrega', 'llevar');
+        $this->withToken($token)->getJson('/api/servicio/fichas')->assertOk()
+            ->assertJsonPath('mis_fichas.0.destino_entrega', 'mesa')
+            ->assertJsonPath('mis_fichas.0.detalles.0.servido', true);
+
+        $itemsMesa = collect([$marcado, $pendiente])->map(fn ($detalle) => [
+            'orden_detalle_id' => $detalle->id, 'producto_id' => $producto->id, 'cantidad' => 1,
+            'precio_unitario' => 40, 'destino_entrega' => 'mesa',
+        ])->all();
+        $url = '/api/ordenes/'.$orden->id;
+        $this->withToken(JWTAuth::fromUser($cajero))->putJson($url, [
+            'expected_version' => $orden->fresh()->version, 'items' => $itemsMesa,
+        ])->assertOk();
+        $this->assertSame($mesero->id, $orden->fresh()->mesero_id);
+        $this->assertSame($tomada->toDateTimeString(), $orden->fresh()->tomada_en->toDateTimeString());
+        $this->assertFalse($orden->asignacionesServicio()->exists());
+
+        $this->putJson($url, [
+            'expected_version' => $orden->fresh()->version,
+            'items' => [...$itemsMesa, ['producto_id' => $producto->id, 'cantidad' => 1, 'precio_unitario' => 40, 'destino_entrega' => 'llevar']],
+        ])->assertOk();
+        $this->assertSame($mesero->id, $orden->asignacionesServicio()->where('destino_entrega', 'mesa')->value('mesero_id'));
+        $this->assertFalse($orden->asignacionesServicio()->where('destino_entrega', 'llevar')->exists());
+        $this->assertSame('servido', $marcado->fresh()->estado_cocina);
+    }
+
     private function escenario(): array
     {
         $role = Role::create(['nombre' => 'Mesero']);

@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Services\CosteoProductoService;
+use App\Services\OrdenDestinoService;
 
 use App\Events\OrdenCreadaEvent;
 use App\Jobs\SendGrillOrderPush;
@@ -679,6 +680,8 @@ class OrdenController extends Controller
                 $this->autorizarMeseroSobrePreorden($orden);
                 $usuarioId = auth('api')->id();
                 $estadoAnterior = $orden->estado;
+                $destinos = app(OrdenDestinoService::class);
+                $destinosAnteriores = $request->has('items') ? $destinos->destinosActuales($orden) : null;
 
                 $clienteId = $orden->cliente_id;
                 if ($request->filled('cliente_id')) {
@@ -776,7 +779,7 @@ class OrdenController extends Controller
                     }
                 }
                 if ($request->has('items')) {
-                    app(\App\Services\OrdenDestinoService::class)->sincronizar($orden);
+                    $destinos->sincronizar($orden, $destinosAnteriores);
                 }
                 if ($esSolicitudCliente) $this->reservarSolicitudClienteEditada($orden);
 
