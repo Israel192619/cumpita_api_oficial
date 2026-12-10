@@ -1,0 +1,107 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Orden;
+use App\Services\TableroDeliveryService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class TableroDeliveryController extends Controller
+{
+    public function index(Request $request, TableroDeliveryService $delivery): JsonResponse
+    {
+        $mesero = $request->user('api');
+        $delivery->verificarMesero($mesero);
+        $fecha = $request->validate(['fecha' => ['required', 'date_format:Y-m-d']])['fecha'];
+        $ubicaciones = DB::table('servicio_delivery_ubicaciones')->where('mesero_id', $mesero->id)
+            ->orderBy('id')->get(['id', 'nombre']);
+        $ordenes = $delivery->pedidos($mesero, $fecha)
+            ->with(['cliente:id,nombre,direccion', 'detalles:id,orden_id,destino_entrega', 'asignacionesServicio'])
+            ->withSum('pagos as pagado_neto', 'monto_pagado')->orderBy('created_at')->orderBy('id')->get()
+            ->filter(fn (Orden $orden) => $delivery->esResponsable($orden, $mesero));
+        $tarjetas = DB::table('servicio_delivery_tarjetas')->whereIn('orden_id', $ordenes->modelKeys())->get()->keyBy('orden_id');
+        $pedidos = $ordenes->map(function (Orden $orden) use ($tarjetas, $ubicaciones) {
+            $tarjeta = $tarjetas->get($orden->id);
+            $ubicacion = $tarjeta?->ubicacion_id;
+            $saldo = round(max(0, (float) $orden->total - (float) $orden->pagado_neto), 2);
+
+            return [
+                'id' => (int) $orden->id,
+                'numero_orden' => (int) $orden->numero_orden,
+                'cliente' => $orden->cliente?->nombre,
+                'direccion' => $orden->cliente?->direccion,
+                'saldo' => $saldo,
+                'pago' => $saldo <= 0 ? 'pagado' : ((float) $orden->pagado_neto > 0 ? 'parcial' : 'pendiente'),
+                'ubicacion_id' => $ubicacion !== null && $ubicaciones->contains('id', $ubicacion) ? (int) $ubicacion : null,
+                'platos_devueltos' => (bool) $tarjeta?->platos_devueltos,
+            ];
+        })->values();
+
+        return response()->json(['ubicaciones' => $ubicaciones, 'pedidos' => $pedidos])
+            ->header('Cache-Control', 'no-store');
+    }
+
+    public function crearUbicacion(Request $request, TableroDeliveryService $delivery): JsonResponse
+    {
+        $mesero = $request->user('api');
+        $delivery->verificarMesero($mesero);
+        $nombre = $request->validate(['nombre' => ['required', 'string', 'max:60']])['nombre'];
+        $ubicacion = DB::table('servicio_delivery_ubicaciones')->insertOrIgnore([
+            'mesero_id' => $mesero->id, 'nombre' => $nombre, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        abort_unless($ubicacion === 1, 422, 'Ya existe una ubicación con ese nombre.');
+
+        return response()->json(['mensaje' => 'Ubicación creada.'], 201);
+    }
+
+    public function actualizarTarjeta(Request $request, int $orden, TableroDeliveryService $delivery): JsonResponse
+    {
+        $datos = $request->validate([
+            'ubicacion_id' => ['sometimes', 'nullable', 'integer'],
+            'platos_devueltos' => ['sometimes', 'required', 'boolean'],
+        ]);
+        abort_if($datos === [], 422, 'Indica qué deseas cambiar.');
+        $mesero = $request->user('api');
+        $delivery->verificarMesero($mesero);
+
+        DB::transaction(function () use ($orden, $delivery, $mesero, $datos) {
+            $pedido = Orden::query()->lockForUpdate()->findOrFail($orden);
+            $delivery->verificarPedido($pedido, $mesero);
+            if (isset($datos['ubicacion_id'])) {
+                abort_unless(DB::table('servicio_delivery_ubicaciones')->where('mesero_id', $mesero->id)
+                    ->where('id', $datos['ubicacion_id'])->exists(), 422, 'Elige una de tus ubicaciones.');
+            }
+            DB::table('servicio_delivery_tarjetas')->upsert(
+                [['orden_id' => $orden, ...$datos, 'created_at' => now(), 'updated_at' => now()]],
+                ['orden_id'], [...array_keys($datos), 'updated_at']
+            );
+        });
+
+        return response()->json(null, 204);
+    }
+
+    public function detalleCobro(Request $request, int $orden, TableroDeliveryService $delivery): JsonResponse
+    {
+        $mesero = $request->user('api');
+        $delivery->verificarMesero($mesero);
+        $pedido = Orden::with(['detalles' => fn ($q) => $q->withSum('opciones as extras', 'precio_extra'),
+            'detalles.producto:id,nombre', 'pagos'])->findOrFail($orden);
+        $delivery->verificarPedido($pedido, $mesero);
+
+        return response()->json([
+            'total' => (float) $pedido->total,
+            'saldo' => round((float) $pedido->saldo_pendiente, 2),
+            'efectivo_habilitado' => $delivery->cajaEfectivo() !== null,
+            'productos' => $pedido->detalles->map(fn ($detalle) => [
+                'id' => (int) $detalle->id,
+                'producto' => $detalle->producto?->nombre ?? 'Producto',
+                'cantidad' => (int) $detalle->cantidad,
+                'precio' => round((float) $detalle->precio_unitario + (float) $detalle->extras, 2),
+                'descuento' => (float) $detalle->descuento_unitario,
+            ])->values(),
+        ])->header('Cache-Control', 'no-store');
+    }
+}

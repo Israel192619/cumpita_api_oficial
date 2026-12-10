@@ -8,6 +8,7 @@ use App\Models\Orden;
 use App\Models\PagoOrden;
 use App\Models\PagoOrdenCorreccion;
 use App\Models\Caja;
+use App\Services\TableroDeliveryService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -34,6 +35,24 @@ class PagoOrdenController extends Controller
      */
     public function store(Request $request)
     {
+        return $this->registrarPago($request);
+    }
+
+    public function storeDelivery(Request $request, int $orden, TableroDeliveryService $delivery)
+    {
+        $delivery->verificarMesero($request->user('api'));
+        $request->validate([
+            'saldo_esperado' => ['required', 'numeric', 'decimal:0,2', 'min:0.01'],
+            'monto_recibido' => ['required', 'numeric', 'decimal:0,2', 'min:0.01', 'max:99999999.99'],
+            'tipo_pago' => ['prohibited'],
+        ]);
+        $request->merge(['id_orden' => $orden, 'tipo_pago' => 'pago']);
+
+        return $this->registrarPago($request, $delivery);
+    }
+
+    private function registrarPago(Request $request, ?TableroDeliveryService $delivery = null)
+    {
         $request->validate([
             'id_orden'       => 'required|exists:ordenes,id',
             'monto_recibido' => 'required|numeric|min:0.01',
@@ -43,9 +62,10 @@ class PagoOrdenController extends Controller
             'cambio_devuelto' => 'nullable|numeric',
         ]);
 
-        return DB::transaction(function () use ($request) {
+        return DB::transaction(function () use ($request, $delivery) {
 
             $orden = Orden::lockForUpdate()->findOrFail($request->id_orden);
+            $delivery?->verificarPedido($orden, $request->user('api'));
             abort_if($orden->estado === 'cancelado', 422,
                 'No se pueden registrar pagos en una orden cancelada.');
             $cajaId = null;
@@ -54,7 +74,7 @@ class PagoOrdenController extends Controller
             // una caja física abierta a la que el cajero está autorizado.
             if ($request->metodo_pago === 'efectivo') {
                 $usuarioId = auth('api')->id();
-                $caja = Caja::where(function ($query) use ($usuarioId) {
+                $caja = $delivery ? $delivery->cajaEfectivo(true) : Caja::where(function ($query) use ($usuarioId) {
                         $query->where('user_id', $usuarioId)
                             ->orWhereHas('usuarios', fn ($usuarios) => $usuarios->where('users.id', $usuarioId));
                     })
@@ -64,7 +84,8 @@ class PagoOrdenController extends Controller
 
                 if (!$caja) {
                     return response()->json([
-                        'error' => 'No tienes acceso a una caja abierta para registrar pagos en efectivo.'
+                        'error' => $delivery ? 'La caja configurada para delivery no está disponible. Consulta con Administración.'
+                            : 'No tienes acceso a una caja abierta para registrar pagos en efectivo.'
                     ], 422);
                 }
 
@@ -76,6 +97,11 @@ class PagoOrdenController extends Controller
 
             $saldoActual = (float) $orden->total - (float) $pagosAnteriores;
             $montoRecibido = (float) $request->monto_recibido;
+            if ($delivery) {
+                $saldoActual = round($saldoActual, 2);
+                $this->verificarSaldoDelivery($request, $saldoActual);
+                abort_if($request->metodo_pago === 'qr' && $montoRecibido > $saldoActual, 422, 'El monto QR supera el saldo pendiente.');
+            }
             $tipoPago = $request->tipo_pago;
 
             $totalPagado = PagoOrden::where('id_orden', $orden->id)
@@ -169,11 +195,18 @@ class PagoOrdenController extends Controller
 
             $saldoPendiente = max(0, (float) $orden->total - (float) $pagosTotales);
 
-            event(new CajaActualizadaEvent(
+            $eventoCaja = new CajaActualizadaEvent(
                 (int) ($cajaId ?? 0),
                 $tipoPago === 'devolucion' ? 'devolucion_registrada' : 'pago_registrado'
-            ));
-            DB::afterCommit(fn () => event(ServicioFichaActualizadaEvent::desdeOrden($orden, 'pago_delivery')));
+            );
+            if ($delivery) {
+                DB::afterCommit(fn () => rescue(fn () => event($eventoCaja)));
+            } else {
+                event($eventoCaja);
+            }
+            DB::afterCommit(fn () => $delivery
+                ? rescue(fn () => event(ServicioFichaActualizadaEvent::desdeOrden($orden, 'pago_delivery')))
+                : event(ServicioFichaActualizadaEvent::desdeOrden($orden, 'pago_delivery')));
 
             return response()->json([
                 'mensaje'         => 'Pago procesado correctamente.',
@@ -188,6 +221,24 @@ class PagoOrdenController extends Controller
 
     public function storeDividido(Request $request)
     {
+        return $this->registrarDividido($request);
+    }
+
+    public function storeDeliveryDividido(Request $request, int $orden, TableroDeliveryService $delivery)
+    {
+        $delivery->verificarMesero($request->user('api'));
+        $request->validate([
+            'saldo_esperado' => ['required', 'numeric', 'decimal:0,2', 'min:0.01'],
+            'pagos.*.monto_aplicado' => ['numeric', 'decimal:0,2', 'max:99999999.99'],
+            'pagos.*.monto_recibido' => ['nullable', 'numeric', 'decimal:0,2', 'max:99999999.99'],
+        ]);
+        $request->merge(['id_orden' => $orden]);
+
+        return $this->registrarDividido($request, $delivery);
+    }
+
+    private function registrarDividido(Request $request, ?TableroDeliveryService $delivery = null)
+    {
         $data = $request->validate([
             'id_orden' => ['required', 'exists:ordenes,id'],
             'pagos' => ['required', 'array', 'min:2', 'max:10'],
@@ -196,12 +247,14 @@ class PagoOrdenController extends Controller
             'pagos.*.monto_recibido' => ['nullable', 'numeric', 'min:0.01'],
         ]);
 
-        return DB::transaction(function () use ($data) {
+        return DB::transaction(function () use ($data, $request, $delivery) {
             $orden = Orden::lockForUpdate()->findOrFail($data['id_orden']);
+            $delivery?->verificarPedido($orden, $request->user('api'));
             abort_if($orden->estado === 'cancelado', 422, 'No se pueden registrar pagos en una orden cancelada.');
 
             $pagosAnteriores = round((float) PagoOrden::where('id_orden', $orden->id)->sum('monto_pagado'), 2);
             $saldoActual = round(max(0, (float) $orden->total - $pagosAnteriores), 2);
+            if ($delivery) $this->verificarSaldoDelivery($request, $saldoActual);
             abort_if($saldoActual <= 0, 422, 'La orden ya se encuentra completamente pagada.');
 
             $partes = collect($data['pagos'])->map(function (array $pago) {
@@ -223,14 +276,15 @@ class PagoOrdenController extends Controller
             $cajaId = null;
             if ($partes->contains(fn ($pago) => $pago['metodo_pago'] === 'efectivo')) {
                 $usuarioId = auth('api')->id();
-                $caja = Caja::where(function ($query) use ($usuarioId) {
+                $caja = $delivery ? $delivery->cajaEfectivo(true) : Caja::where(function ($query) use ($usuarioId) {
                         $query->where('user_id', $usuarioId)
                             ->orWhereHas('usuarios', fn ($usuarios) => $usuarios->where('users.id', $usuarioId));
                     })
                     ->where('estado', 'abierta')
                     ->lockForUpdate()
                     ->first();
-                abort_unless($caja, 422, 'No tienes acceso a una caja abierta para registrar pagos en efectivo.');
+                abort_unless($caja, 422, $delivery ? 'La caja configurada para delivery no está disponible. Consulta con Administración.'
+                    : 'No tienes acceso a una caja abierta para registrar pagos en efectivo.');
                 $cajaId = $caja->id;
             }
 
@@ -257,9 +311,16 @@ class PagoOrdenController extends Controller
             }
             $orden->save();
 
-            DB::afterCommit(function () use ($orden, $cajaId) {
-                event(new CajaActualizadaEvent((int) ($cajaId ?? 0), 'pago_dividido_registrado'));
-                event(ServicioFichaActualizadaEvent::desdeOrden($orden, 'pago_delivery'));
+            DB::afterCommit(function () use ($orden, $cajaId, $delivery) {
+                $cajaActualizada = fn () => event(new CajaActualizadaEvent((int) ($cajaId ?? 0), 'pago_dividido_registrado'));
+                $fichaActualizada = fn () => event(ServicioFichaActualizadaEvent::desdeOrden($orden, 'pago_delivery'));
+                if ($delivery) {
+                    rescue($cajaActualizada);
+                    rescue($fichaActualizada);
+                } else {
+                    $cajaActualizada();
+                    $fichaActualizada();
+                }
             });
 
             return response()->json([
@@ -269,6 +330,12 @@ class PagoOrdenController extends Controller
                 'saldo_pendiente' => $saldoPendiente,
             ], 201);
         });
+    }
+
+    private function verificarSaldoDelivery(Request $request, float $saldoActual): void
+    {
+        abort_unless(round((float) $request->input('saldo_esperado'), 2) === $saldoActual, 409,
+            'El saldo cambió. Vuelve a abrir el cobro y revisa el nuevo importe.');
     }
 
     /**
