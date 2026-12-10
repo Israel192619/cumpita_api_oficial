@@ -322,6 +322,66 @@ class ServicioController extends Controller
         return response()->json(['message' => 'Producto confirmado.', 'detalle_id' => $detalle->id]);
     }
 
+    public function entregarCategoria(Request $request, Orden $orden, KdsEstacionService $kds)
+    {
+        $mesero = $this->meseroServicio();
+        $data = $request->validate([
+            'destino_entrega' => ['required', 'in:mesa,llevar,delivery'],
+            'categoria_id' => ['required', 'integer', 'min:1'],
+            'version' => ['required', 'integer', 'min:0'],
+            'detalle_ids' => ['required', 'array', 'min:2'],
+            'detalle_ids.*' => ['required', 'integer', 'distinct', 'min:1'],
+        ]);
+
+        $cambios = DB::transaction(function () use ($orden, $data, $mesero, $kds) {
+            $actual = Orden::lockForUpdate()->findOrFail($orden->id);
+            $this->asegurarOrdenOperativa($actual);
+            abort_if(in_array($actual->estado, ['entregado', 'cancelado'], true), 409, 'La ficha ya está cerrada.');
+            $destino = $data['destino_entrega'];
+            abort_unless($this->responsableFichaId($actual, $destino) === (int) $mesero->id, 403, 'Esta ficha no está asignada a tu sesión.');
+            abort_unless((int) $actual->version === (int) $data['version'], 409, 'La ficha cambió. Revisa los productos e inténtalo de nuevo.');
+
+            $defecto = $this->destinoPredeterminado($actual);
+            $colaboracion = app(ServicioColaboracionService::class);
+            $detalles = $actual->detalles()->whereHas('producto', fn ($producto) => $producto->where('categoria_id', $data['categoria_id']))
+                ->where(fn ($query) => $query->where('destino_entrega', $destino)
+                    ->when($destino === $defecto, fn ($query) => $query->orWhereNull('destino_entrega')))
+                ->with(['estadosEstacion', 'historialCambios.user'])->orderBy('id')->lockForUpdate()->get();
+            $estados = $detalles->mapWithKeys(fn ($detalle) => [$detalle->id => $colaboracion->estado($detalle)]);
+            $pendientes = $detalles->reject(fn ($detalle) => $estados[$detalle->id]['servido']);
+            $ids = collect($data['detalle_ids'])->map(fn ($id) => (int) $id)->sort()->values()->all();
+            abort_unless($pendientes->modelKeys() === $ids, 409, 'Los productos de esta categoría cambiaron. Revisa la ficha.');
+
+            foreach ($pendientes as $detalle) {
+                $llevando = $estados[$detalle->id]['llevando_por_id'];
+                abort_if($llevando && (int) $llevando !== (int) $mesero->id, 409, 'Otro mesero está llevando un producto de esta categoría.');
+            }
+
+            $kds->sincronizar($pendientes);
+            $pendientes->load('estadosEstacion');
+            $anteriores = $pendientes->mapWithKeys(fn ($detalle) => [
+                $detalle->id => $this->estadoAnteriorEntrega($detalle, $detalle->estadosEstacion),
+            ]);
+
+            $servido = ['estado_cocina' => 'servido', 'fecha_servido' => now()];
+            OrdenDetalle::whereIn('id', $ids)->update($servido);
+            OrdenDetalleEstacion::whereIn('orden_detalle_id', $ids)->update(['estado' => 'servido', 'fecha_servido' => $servido['fecha_servido']]);
+            foreach ($pendientes as $detalle) {
+                $colaboracion->registrar($detalle, (int) $mesero->id, 'entregar', $anteriores[$detalle->id]);
+            }
+
+            return array_map(fn ($id) => ['id' => $id, 'listo' => true, 'servido' => true], $ids);
+        });
+
+        try {
+            event(new OrdenCocinaActualizadaEvent($orden, [], 'servicio_categoria', $cambios));
+        } catch (\Throwable $e) {
+            Log::warning('No se pudo notificar la entrega por categoría.', ['orden_id' => $orden->id, 'error' => $e->getMessage()]);
+        }
+
+        return response()->json(['detalle_ids' => array_column($cambios, 'id')]);
+    }
+
     public function desconfirmarDetalle(OrdenDetalle $detalle, KdsEstacionService $kds)
     {
         $mesero = $this->meseroServicio();
@@ -866,6 +926,8 @@ class ServicioController extends Controller
                 'id' => $detalle->id, 'cantidad' => $detalle->cantidad, 'producto' => $detalle->producto?->nombre,
                 'producto_id' => $detalle->producto_id, 'imagen_url' => $detalle->producto?->imagen_url,
                 'categoria' => $detalle->producto?->categoria?->parent?->nombre ?? $detalle->producto?->categoria?->nombre ?? 'Sin categoría',
+                'categoria_directa_id' => $detalle->producto?->categoria_id,
+                'categoria_directa' => $detalle->producto?->categoria?->nombre,
                 'precio_unitario' => (float) $detalle->precio_unitario,
                 'nota' => $detalle->nota, 'listo' => $listo, 'preparacion' => $kds->preparacionServicio($detalle),
                 ...app(ServicioColaboracionService::class)->estado($detalle),
@@ -908,6 +970,7 @@ class ServicioController extends Controller
         return [
             'id' => $orden->id, 'numero_orden' => $orden->numero_orden, 'created_at' => $orden->created_at,
             'ficha_clave' => $orden->id.'-'.$destino,
+            'version' => (int) $orden->version,
             'destino_entrega' => $destino,
             'es_mixta' => $esMixta,
             'sufijo_ficha' => $esMixta ? match ($destino) {
@@ -1106,12 +1169,12 @@ class ServicioController extends Controller
         ]);
     }
 
-    private function estadoAnteriorEntrega(OrdenDetalle $detalle): array
+    private function estadoAnteriorEntrega(OrdenDetalle $detalle, ?\Illuminate\Support\Collection $estados = null): array
     {
         return [
             'estado_cocina' => $detalle->estado_cocina,
             'fecha_servido' => $detalle->fecha_servido?->toIso8601String(),
-            'estados_estacion' => $detalle->estadosEstacion()->get()->map(fn ($estado) => [
+            'estados_estacion' => ($estados ?? $detalle->estadosEstacion()->get())->map(fn ($estado) => [
                 'estacion_id' => $estado->estacion_id,
                 'estado' => $estado->estado,
                 'fecha_servido' => $estado->fecha_servido?->toIso8601String(),
