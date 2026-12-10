@@ -322,7 +322,7 @@ class ServicioController extends Controller
         return response()->json(['message' => 'Producto confirmado.', 'detalle_id' => $detalle->id]);
     }
 
-    public function entregarCategoria(Request $request, Orden $orden)
+    public function entregarCategoria(Request $request, Orden $orden, KdsEstacionService $kds)
     {
         $mesero = $this->meseroServicio();
         $data = $request->validate([
@@ -333,7 +333,7 @@ class ServicioController extends Controller
             'detalle_ids.*' => ['required', 'integer', 'distinct', 'min:1'],
         ]);
 
-        $cambios = DB::transaction(function () use ($orden, $data, $mesero) {
+        $cambios = DB::transaction(function () use ($orden, $data, $mesero, $kds) {
             $actual = Orden::lockForUpdate()->findOrFail($orden->id);
             $this->asegurarOrdenOperativa($actual);
             abort_if(in_array($actual->estado, ['entregado', 'cancelado'], true), 409, 'La ficha ya está cerrada.');
@@ -352,15 +352,16 @@ class ServicioController extends Controller
             $ids = collect($data['detalle_ids'])->map(fn ($id) => (int) $id)->sort()->values()->all();
             abort_unless($pendientes->modelKeys() === $ids, 409, 'Los productos de esta categoría cambiaron. Revisa la ficha.');
 
-            $anteriores = [];
             foreach ($pendientes as $detalle) {
                 $llevando = $estados[$detalle->id]['llevando_por_id'];
                 abort_if($llevando && (int) $llevando !== (int) $mesero->id, 409, 'Otro mesero está llevando un producto de esta categoría.');
-                abort_unless($detalle->estadosEstacion->isNotEmpty() && $detalle->estadosEstacion->every(
-                    fn ($estado) => in_array($estado->estado, self::ESTADOS_LISTOS, true)
-                ), 409, 'Todavía hay productos en preparación en esta categoría.');
-                $anteriores[$detalle->id] = $this->estadoAnteriorEntrega($detalle, $detalle->estadosEstacion);
             }
+
+            $kds->sincronizar($pendientes);
+            $pendientes->load('estadosEstacion');
+            $anteriores = $pendientes->mapWithKeys(fn ($detalle) => [
+                $detalle->id => $this->estadoAnteriorEntrega($detalle, $detalle->estadosEstacion),
+            ]);
 
             $servido = ['estado_cocina' => 'servido', 'fecha_servido' => now()];
             OrdenDetalle::whereIn('id', $ids)->update($servido);
