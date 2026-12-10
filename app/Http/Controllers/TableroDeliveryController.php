@@ -7,6 +7,8 @@ use App\Models\User;
 use App\Services\OrdenDestinoService;
 use App\Services\ServicioColaboracionService;
 use App\Services\TableroDeliveryService;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -49,7 +51,7 @@ class TableroDeliveryController extends Controller
                 ])->values(),
                 'resumen_productos' => $this->resumirProductos($orden, $destinos, $colaboracion),
             ];
-        })->values();
+        })->sortBy(fn (array $pedido) => $tarjetas->get($pedido['id'])?->posicion ?? PHP_INT_MAX)->values();
 
         return response()->json(['ubicaciones' => $ubicaciones, 'pedidos' => $pedidos])
             ->header('Cache-Control', 'no-store');
@@ -61,10 +63,16 @@ class TableroDeliveryController extends Controller
         $delivery->verificarMesero($mesero);
         $cabecera = $request->validate([
             'id' => ['required', 'uuid'],
-            'tipo' => ['required', 'in:ubicacion,mover,platos,comentario'],
+            'tipo' => ['required', 'in:ubicacion,renombrar,mover,ordenar,platos,comentario'],
         ]);
         $datos = $request->validate(match ($cabecera['tipo']) {
             'ubicacion' => ['nombre' => ['required', 'string', 'max:60']],
+            'renombrar' => ['ubicacion_id' => ['required', 'integer'], 'nombre' => ['required', 'string', 'max:60']],
+            'ordenar' => [
+                'orden_id' => ['required', 'integer'], 'ubicacion_id' => ['present', 'nullable', 'integer'],
+                'antes_de' => ['present', 'nullable', 'integer', 'different:orden_id'],
+                'fecha' => ['required', 'date_format:Y-m-d'],
+            ],
             'mover' => ['orden_id' => ['required', 'integer'], 'ubicacion_id' => ['present', 'nullable', 'integer']],
             'platos' => ['orden_id' => ['required', 'integer'], 'platos_devueltos' => ['required', 'boolean']],
             'comentario' => ['orden_id' => ['required', 'integer'], 'texto' => ['required', 'string', 'max:500']],
@@ -91,6 +99,15 @@ class TableroDeliveryController extends Controller
                     ->where('nombre', $datos['nombre'])->first(['id', 'nombre']);
                 abort_unless($ubicacion, 422, 'No se pudo crear la ubicación.');
                 $resultado = ['ubicacion' => $ubicacion];
+            } elseif ($cabecera['tipo'] === 'renombrar') {
+                $ubicacion = $this->ubicacionDelMesero($actual->id, $datos['ubicacion_id']);
+                abort_unless($ubicacion->exists(), 404, 'Ya no existe esa ubicación.');
+                try {
+                    $ubicacion->update(['nombre' => $datos['nombre'], 'updated_at' => now()]);
+                } catch (UniqueConstraintViolationException) {
+                    abort(422, 'Ya existe una ubicación con ese nombre.');
+                }
+                $resultado = ['guardado' => true];
             } else {
                 $orden = Orden::query()->lockForUpdate()->findOrFail($datos['orden_id']);
                 $delivery->verificarPedido($orden, $actual);
@@ -99,6 +116,8 @@ class TableroDeliveryController extends Controller
                         'id' => $cabecera['id'], 'orden_id' => $orden->id, 'mesero_id' => $actual->id,
                         'texto' => $datos['texto'], 'created_at' => now(),
                     ]);
+                } elseif ($cabecera['tipo'] === 'ordenar') {
+                    $this->ordenarTarjeta($orden, $actual, $datos, $delivery);
                 } else {
                     unset($datos['orden_id']);
                     $this->guardarTarjeta($orden->id, $actual->id, $datos);
@@ -142,19 +161,66 @@ class TableroDeliveryController extends Controller
         $delivery->verificarMesero($mesero);
 
         DB::transaction(function () use ($orden, $delivery, $mesero, $datos) {
+            $actual = User::query()->lockForUpdate()->findOrFail($mesero->id);
             $pedido = Orden::query()->lockForUpdate()->findOrFail($orden);
-            $delivery->verificarPedido($pedido, $mesero);
-            $this->guardarTarjeta($orden, $mesero->id, $datos);
-        });
+            $delivery->verificarPedido($pedido, $actual);
+            $this->guardarTarjeta($orden, $actual->id, $datos);
+        }, 3);
 
         return response()->json(null, 204);
     }
 
+    private function ubicacionDelMesero(int $mesero, int $ubicacion): Builder
+    {
+        return DB::table('servicio_delivery_ubicaciones')->where('mesero_id', $mesero)->where('id', $ubicacion);
+    }
+
+    private function ordenarTarjeta(Orden $orden, User $mesero, array $datos, TableroDeliveryService $delivery): void
+    {
+        $ubicacion = $datos['ubicacion_id'] === null ? null : (int) $datos['ubicacion_id'];
+        $this->verificarUbicacion($mesero->id, $ubicacion);
+        $pedidos = $delivery->pedidos($mesero, $datos['fecha'])
+            ->with(['detalles', 'asignacionesServicio'])->orderBy('created_at')->orderBy('id')->get()
+            ->filter(fn (Orden $pedido) => $delivery->esResponsable($pedido, $mesero));
+        abort_unless($pedidos->contains($orden), 422, 'El pedido ya no aparece en el tablero de esa fecha.');
+
+        $tarjetas = DB::table('servicio_delivery_tarjetas')->whereIn('orden_id', $pedidos->modelKeys())
+            ->get()->keyBy('orden_id');
+        $ubicacionesPropias = DB::table('servicio_delivery_ubicaciones')->where('mesero_id', $mesero->id)
+            ->pluck('id')->map(fn ($id) => (int) $id)->flip();
+        $lista = collect($pedidos->modelKeys())->filter(function (int $id) use ($orden, $ubicacion, $tarjetas, $ubicacionesPropias) {
+            $actual = (int) $tarjetas->get($id)?->ubicacion_id;
+            // Una ubicación de otro mesero (por reasignación) se presenta como «Sin ubicación».
+            $actual = $ubicacionesPropias->has($actual) ? $actual : null;
+            return $id !== (int) $orden->id && $actual === $ubicacion;
+        })->sortBy(fn (int $id) => $tarjetas->get($id)?->posicion ?? PHP_INT_MAX)->values()->all();
+
+        $indice = $datos['antes_de'] === null ? false : array_search((int) $datos['antes_de'], $lista, true);
+        array_splice($lista, $indice === false ? count($lista) : $indice, 0, [(int) $orden->id]);
+        $this->guardarTarjeta($orden->id, $mesero->id, ['ubicacion_id' => $ubicacion]);
+        $cambios = [];
+        $ahora = now();
+        foreach ($lista as $posicion => $id) {
+            if ($tarjetas->get($id)?->posicion !== $posicion || $id === (int) $orden->id) {
+                $cambios[] = ['orden_id' => $id, 'posicion' => $posicion, 'created_at' => $ahora, 'updated_at' => $ahora];
+            }
+        }
+        foreach (array_chunk($cambios, 200) as $lote) {
+            DB::table('servicio_delivery_tarjetas')->upsert($lote, ['orden_id'], ['posicion', 'updated_at']);
+        }
+    }
+
+    private function verificarUbicacion(int $mesero, ?int $ubicacion): void
+    {
+        abort_unless($ubicacion === null || $this->ubicacionDelMesero($mesero, $ubicacion)->exists(),
+            422, 'Elige una de tus ubicaciones.');
+    }
+
     private function guardarTarjeta(int $orden, int $mesero, array $datos): void
     {
-        if (isset($datos['ubicacion_id'])) {
-            abort_unless(DB::table('servicio_delivery_ubicaciones')->where('mesero_id', $mesero)
-                ->where('id', $datos['ubicacion_id'])->exists(), 422, 'Elige una de tus ubicaciones.');
+        if (array_key_exists('ubicacion_id', $datos)) {
+            $this->verificarUbicacion($mesero, $datos['ubicacion_id']);
+            $datos['posicion'] = null;
         }
         DB::table('servicio_delivery_tarjetas')->upsert(
             [['orden_id' => $orden, ...$datos, 'created_at' => now(), 'updated_at' => now()]],

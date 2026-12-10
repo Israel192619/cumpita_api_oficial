@@ -110,6 +110,58 @@ class TableroDeliveryTest extends TestCase
         $this->postJson($url, $comentario)->assertForbidden();
     }
 
+    public function test_ordena_tarjetas_dentro_de_una_ubicacion_y_conserva_el_orden_al_reintentar(): void
+    {
+        $mesero = $this->usuario('Mesero', true);
+        $primero = $this->pedido($mesero);
+        $segundo = $this->pedido($mesero);
+        $tercero = $this->pedido($mesero);
+        $fecha = today()->toDateString();
+        $this->ingresar($mesero);
+        $url = '/api/servicio/delivery/sincronizar';
+        $tablero = '/api/servicio/delivery?fecha='.$fecha;
+        $centro = $this->postJson($url, ['id' => (string) Str::uuid(), 'tipo' => 'ubicacion', 'nombre' => 'Centro'])
+            ->assertOk()->json('ubicacion.id');
+        $this->patchJson("/api/servicio/delivery/tarjetas/$primero", ['ubicacion_id' => $centro])->assertNoContent();
+        $this->patchJson("/api/servicio/delivery/tarjetas/$segundo", ['ubicacion_id' => $centro])->assertNoContent();
+        $this->patchJson("/api/servicio/delivery/tarjetas/$tercero", ['platos_devueltos' => true])->assertNoContent();
+
+        $mover = ['id' => (string) Str::uuid(), 'tipo' => 'ordenar', 'orden_id' => $tercero,
+            'ubicacion_id' => $centro, 'antes_de' => $segundo, 'fecha' => $fecha];
+        $this->postJson($url, $mover)->assertOk();
+        $orden = fn () => array_column($this->getJson($tablero)->assertOk()->json('pedidos'), 'id');
+        $this->assertSame([$primero, $tercero, $segundo], $orden());
+
+        $this->postJson($url, [...$mover, 'id' => (string) Str::uuid(), 'antes_de' => $primero])->assertOk();
+        $this->postJson($url, $mover)->assertOk();
+        $this->assertSame([$tercero, $primero, $segundo], $orden());
+        $this->assertDatabaseHas('servicio_delivery_tarjetas', ['orden_id' => $tercero,
+            'ubicacion_id' => $centro, 'platos_devueltos' => true]);
+    }
+
+    public function test_renombrar_mantiene_la_ubicacion_y_respeta_su_propietario(): void
+    {
+        $mesero = $this->usuario('Mesero', true);
+        $otro = $this->usuario('Mesero', true);
+        $pedido = $this->pedido($mesero);
+        $this->ingresar($mesero);
+        $url = '/api/servicio/delivery/sincronizar';
+        $ubicacion = ['id' => (string) Str::uuid(), 'tipo' => 'ubicacion', 'nombre' => 'Centro'];
+        $centro = $this->postJson($url, $ubicacion)->assertOk()->json('ubicacion.id');
+        $this->postJson($url, [...$ubicacion, 'id' => (string) Str::uuid(), 'nombre' => 'Norte'])->assertOk();
+        $this->patchJson("/api/servicio/delivery/tarjetas/$pedido", ['ubicacion_id' => $centro])->assertNoContent();
+
+        $renombrar = ['id' => (string) Str::uuid(), 'tipo' => 'renombrar', 'ubicacion_id' => $centro, 'nombre' => 'Centro histórico'];
+        $this->postJson($url, [...$renombrar, 'nombre' => 'Norte'])->assertUnprocessable();
+        $this->postJson($url, $renombrar)->assertOk();
+        $this->postJson($url, $renombrar)->assertOk();
+        $this->assertDatabaseHas('servicio_delivery_ubicaciones', ['id' => $centro, 'nombre' => 'Centro histórico']);
+        $this->assertDatabaseHas('servicio_delivery_tarjetas', ['orden_id' => $pedido, 'ubicacion_id' => $centro]);
+
+        $this->ingresar($otro);
+        $this->postJson($url, $renombrar)->assertNotFound();
+    }
+
     public function test_cobro_registra_parcial_y_efectivo_en_la_caja_configurada_sin_duplicar(): void
     {
         $mesero = $this->usuario('Mesero', true);
