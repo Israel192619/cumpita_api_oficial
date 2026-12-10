@@ -11,6 +11,7 @@ use App\Models\Role;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Tests\TestCase;
 use Tymon\JWTAuth\Facades\JWTAuth;
 
@@ -76,6 +77,37 @@ class TableroDeliveryTest extends TestCase
             'cantidad' => 3, 'entregadas' => 1,
             'productos' => [['id' => $detalle->producto_id, 'nombre' => 'Almuerzo', 'cantidad' => 3, 'entregadas' => 1]],
         ]);
+    }
+
+    public function test_sincronizar_es_idempotente_y_un_reintento_no_revierte_cambios_posteriores(): void
+    {
+        $mesero = $this->usuario('Mesero', true);
+        $otro = $this->usuario('Mesero', true);
+        $pedido = $this->pedido($mesero);
+        $url = '/api/servicio/delivery/sincronizar';
+        $this->ingresar($mesero);
+        $ubicacion = ['id' => (string) Str::uuid(), 'tipo' => 'ubicacion', 'nombre' => 'Centro'];
+        $centro = $this->postJson($url, $ubicacion)->assertOk()->json('ubicacion.id');
+        $this->postJson($url, $ubicacion)->assertOk()->assertJsonPath('ubicacion.id', $centro);
+        $this->postJson($url, [...$ubicacion, 'id' => (string) Str::uuid()])->assertOk()->assertJsonPath('ubicacion.id', $centro);
+        $this->postJson($url, ['id' => (string) Str::uuid(), 'tipo' => 'mover', 'orden_id' => $pedido, 'ubicacion_id' => $centro])->assertOk();
+        $comentario = ['id' => (string) Str::uuid(), 'tipo' => 'comentario', 'orden_id' => $pedido, 'texto' => 'Recoger dos platos.'];
+        $this->postJson($url, $comentario)->assertOk();
+        $this->postJson($url, $comentario)->assertOk();
+        $this->postJson($url, [...$comentario, 'texto' => 'Otro comentario'])->assertConflict();
+        $platos = ['id' => (string) Str::uuid(), 'tipo' => 'platos', 'orden_id' => $pedido, 'platos_devueltos' => true];
+        $this->postJson($url, $platos)->assertOk();
+        $this->postJson($url, [...$platos, 'id' => (string) Str::uuid(), 'platos_devueltos' => false])->assertOk();
+        $this->postJson($url, $platos)->assertOk();
+
+        $this->getJson('/api/servicio/delivery?fecha='.today()->toDateString())->assertOk()
+            ->assertJsonPath('pedidos.0.platos_devueltos', false)->assertJsonPath('pedidos.0.ubicacion_id', $centro)
+            ->assertJsonPath('pedidos.0.comentarios.0.texto', $comentario['texto'])
+            ->assertJsonPath('pedidos.0.resumen_productos.cantidad', 1);
+        $this->assertDatabaseCount('servicio_delivery_comentarios', 1);
+        $this->assertDatabaseCount('servicio_delivery_ubicaciones', 1);
+        $this->ingresar($otro);
+        $this->postJson($url, $comentario)->assertForbidden();
     }
 
     public function test_cobro_registra_parcial_y_efectivo_en_la_caja_configurada_sin_duplicar(): void
