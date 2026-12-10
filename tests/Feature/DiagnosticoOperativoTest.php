@@ -18,8 +18,11 @@ class DiagnosticoOperativoTest extends TestCase
     {
         $url = '/api/diagnostico?seccion=incidencias&fecha='.today()->toDateString();
         $this->getJson($url)->assertUnauthorized();
+        $presas = '/api/diagnostico?seccion=presas&fecha='.today()->toDateString();
+        $this->getJson($presas)->assertUnauthorized();
         $this->ingresar('Cajero');
         $this->getJson($url)->assertForbidden();
+        $this->getJson($presas)->assertForbidden();
         $this->ingresar('Soporte');
         $this->getJson($url)->assertOk()->assertHeader('Cache-Control', 'no-store, private');
         $this->getJson('/api/diagnostico?seccion=../../laravel&fecha='.today()->toDateString())->assertUnprocessable();
@@ -29,6 +32,55 @@ class DiagnosticoOperativoTest extends TestCase
         $this->postJson('/api/diagnostico/avisos')->assertForbidden();
         $this->postJson('/api/diagnostico/soporte')->assertForbidden();
         $this->postJson('/api/diagnostico/incidencias')->assertForbidden();
+    }
+
+    public function test_reporte_de_presas_incluye_pedidos_sin_cobrar_y_separa_preordenes_programadas(): void
+    {
+        $usuario = $this->ingresar('Soporte');
+        $fecha = today();
+        $producto = Producto::create([
+            'categoria_id' => Categoria::create(['nombre' => 'Pollos'])->id,
+            'nombre' => 'Pollo doble presa', 'precio' => 25, 'activo' => true,
+        ]);
+        $grupo = Modificador::create(['nombre' => 'Presas de pollo', 'tipo' => 'multiple', 'activo' => true]);
+        $grupoAnterior = Modificador::create(['nombre' => 'Segunda presa', 'tipo' => 'multiple', 'activo' => false]);
+        $otroGrupo = Modificador::create(['nombre' => 'Guarniciones', 'tipo' => 'multiple', 'activo' => true]);
+        $pierna = ModificadorOpcion::create(['modificador_id' => $grupo->id, 'nombre' => 'Pierna', 'activo' => true, 'maneja_stock' => true, 'stock' => 1]);
+        $ala = ModificadorOpcion::create(['modificador_id' => $grupo->id, 'nombre' => 'Ala', 'activo' => true, 'maneja_stock' => true, 'stock' => 0]);
+        $piernaAnterior = ModificadorOpcion::create(['modificador_id' => $grupoAnterior->id, 'nombre' => 'pierna', 'activo' => true, 'maneja_stock' => true, 'stock' => 20]);
+        $yuca = ModificadorOpcion::create(['modificador_id' => $otroGrupo->id, 'nombre' => 'Yuca', 'activo' => true]);
+
+        $registrar = function (array $opciones, int $cantidad = 1, array $datos = []) use ($usuario, $producto, $fecha) {
+            $orden = DB::table('ordenes')->insertGetId([
+                'numero_orden' => 1, 'user_id' => $usuario->id, 'created_at' => $fecha,
+                ...$datos,
+            ]);
+            $detalle = DB::table('orden_detalles')->insertGetId([
+                'orden_id' => $orden, 'producto_id' => $producto->id, 'cantidad' => $cantidad,
+            ]);
+            DB::table('orden_detalle_opciones')->insert(array_map(fn ($id) => [
+                'orden_detalle_id' => $detalle, 'modificador_opcion_id' => $id,
+            ], $opciones));
+        };
+        $registrar([$pierna->id, $pierna->id, $yuca->id], 2);
+        $registrar([$piernaAnterior->id], datos: ['estado' => 'entregado', 'estado_pago' => 'completado']);
+        $registrar([$pierna->id], datos: ['estado_pago' => 'parcial', 'estado_preorden' => 'activada', 'tipo_flujo' => 'preorden',
+            'fecha_orden' => $fecha, 'created_at' => $fecha->copy()->subDay()]);
+        $registrar([$pierna->id], datos: ['estado' => 'cancelado']);
+        $registrar([$pierna->id], datos: ['estado_solicitud' => 'pendiente', 'estado_preorden' => 'programada', 'tipo_flujo' => 'preorden']);
+        $registrar([$pierna->id], datos: ['estado_solicitud' => 'aceptada', 'estado_preorden' => 'programada', 'tipo_flujo' => 'preorden',
+            'solicitud_revisada_en' => $fecha, 'created_at' => $fecha->copy()->subDay()]);
+        $registrar([$pierna->id], datos: ['created_at' => $fecha->copy()->subDay()]);
+
+        $res = $this->getJson('/api/diagnostico?seccion=presas&fecha='.$fecha->toDateString())
+            ->assertOk()->assertHeader('Cache-Control', 'no-store, private')
+            ->assertJsonPath('reporte.totales', ['vendidas' => 6, 'sin_pago' => 4, 'pago_parcial' => 1, 'programadas' => 1])
+            ->assertJsonCount(2, 'reporte.presas');
+        $presas = collect($res->json('reporte.presas'))->keyBy(fn ($fila) => strtolower($fila['presa']));
+        $this->assertSame(1, $presas['pierna']['stock_actual']);
+        $this->assertSame(6, $presas['pierna']['vendidas']);
+        $this->assertSame(0, $presas['ala']['stock_actual']);
+        $this->assertSame(0, $presas['ala']['vendidas']);
     }
 
     public function test_administracion_puede_preparar_el_rol_sin_duplicarlo(): void
