@@ -3,6 +3,8 @@
 namespace App\Http\Controllers;
 
 use App\Models\Orden;
+use App\Services\OrdenDestinoService;
+use App\Services\ServicioColaboracionService;
 use App\Services\TableroDeliveryService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -81,6 +83,32 @@ class TableroDeliveryController extends Controller
         });
 
         return response()->json(null, 204);
+    }
+
+    public function productos(Request $request, int $orden, TableroDeliveryService $delivery,
+        OrdenDestinoService $destinos, ServicioColaboracionService $colaboracion): JsonResponse
+    {
+        $mesero = $request->user('api');
+        $delivery->verificarMesero($mesero);
+        $pedido = Orden::with(['asignacionesServicio', 'detalles.producto:id,nombre'])->findOrFail($orden);
+        $delivery->verificarPedido($pedido, $mesero);
+
+        $predeterminado = $destinos->destinoPredeterminado($pedido);
+        $detalles = $pedido->detalles->filter(fn ($detalle) => ($detalle->destino_entrega ?: $predeterminado) === 'delivery');
+        if ($pedido->estado !== 'entregado') $detalles->load('historialCambios.user:id,name');
+        $productos = $detalles->groupBy('producto_id')->map(fn ($filas, $id) => [
+            'id' => (int) $id,
+            'nombre' => $filas->first()->producto?->nombre ?? 'Producto',
+            'cantidad' => (int) $filas->sum('cantidad'),
+            'entregadas' => (int) $filas->sum(fn ($detalle) => $pedido->estado === 'entregado' || $colaboracion->estado($detalle)['servido']
+                ? $detalle->cantidad : 0),
+        ])->sortBy('nombre')->values();
+
+        return response()->json([
+            'productos' => $productos,
+            'cantidad' => $productos->sum('cantidad'),
+            'entregadas' => $productos->sum('entregadas'),
+        ])->header('Cache-Control', 'no-store');
     }
 
     public function detalleCobro(Request $request, int $orden, TableroDeliveryService $delivery): JsonResponse

@@ -182,6 +182,7 @@ Route::middleware('jwt')->group(function () {
             Route::get('/', [\App\Http\Controllers\TableroDeliveryController::class, 'index']);
             Route::post('ubicaciones', [\App\Http\Controllers\TableroDeliveryController::class, 'crearUbicacion']);
             Route::patch('tarjetas/{orden}', [\App\Http\Controllers\TableroDeliveryController::class, 'actualizarTarjeta'])->whereNumber('orden');
+            Route::get('tarjetas/{orden}/productos', [\App\Http\Controllers\TableroDeliveryController::class, 'productos'])->whereNumber('orden');
             Route::get('tarjetas/{orden}/cobro', [\App\Http\Controllers\TableroDeliveryController::class, 'detalleCobro'])->whereNumber('orden');
             Route::post('tarjetas/{orden}/cobro', [PagoOrdenController::class, 'storeDelivery'])->whereNumber('orden');
             Route::post('tarjetas/{orden}/cobro-dividido', [PagoOrdenController::class, 'storeDeliveryDividido'])->whereNumber('orden');

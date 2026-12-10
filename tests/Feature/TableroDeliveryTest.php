@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\Caja;
 use App\Models\Categoria;
 use App\Models\Cliente;
+use App\Models\HistorialCambioOrden;
 use App\Models\Producto;
 use App\Models\Role;
 use App\Models\User;
@@ -48,6 +49,33 @@ class TableroDeliveryTest extends TestCase
         $this->ingresar($otro);
         $this->patchJson("/api/servicio/delivery/tarjetas/$ajeno", ['ubicacion_id' => $centro])->assertUnprocessable();
         $this->getJson("/api/servicio/delivery/tarjetas/$mixto/cobro")->assertForbidden();
+    }
+
+    public function test_productos_agrupa_cantidades_y_excluye_otro_destino_del_mismo_pedido(): void
+    {
+        $mesero = $this->usuario('Mesero', true);
+        $otro = $this->usuario('Mesero', true);
+        $pedido = $this->pedido($otro);
+        $detalle = DB::table('orden_detalles')->where('orden_id', $pedido)->first();
+        DB::table('orden_detalles')->insert([
+            ['orden_id' => $pedido, 'producto_id' => $detalle->producto_id, 'destino_entrega' => 'delivery', 'cantidad' => 2],
+            ['orden_id' => $pedido, 'producto_id' => $detalle->producto_id, 'destino_entrega' => 'mesa', 'cantidad' => 4],
+        ]);
+        DB::table('orden_servicio_asignaciones')->insert(['orden_id' => $pedido, 'destino_entrega' => 'delivery', 'mesero_id' => $mesero->id]);
+        HistorialCambioOrden::create([
+            'orden_id' => $pedido, 'orden_detalle_id' => $detalle->id, 'user_id' => $mesero->id,
+            'tipo_cambio' => 'estado_cambiado', 'datos_nuevo' => ['origen' => 'colaboracion_servicio', 'accion' => 'entregar'],
+        ]);
+
+        $url = "/api/servicio/delivery/tarjetas/$pedido/productos";
+        $this->getJson($url)->assertUnauthorized();
+        $this->ingresar($otro);
+        $this->getJson($url)->assertForbidden();
+        $this->ingresar($mesero);
+        $this->getJson($url)->assertOk()->assertHeader('Cache-Control', 'no-store, private')->assertExactJson([
+            'cantidad' => 3, 'entregadas' => 1,
+            'productos' => [['id' => $detalle->producto_id, 'nombre' => 'Almuerzo', 'cantidad' => 3, 'entregadas' => 1]],
+        ]);
     }
 
     public function test_cobro_registra_parcial_y_efectivo_en_la_caja_configurada_sin_duplicar(): void
