@@ -6,20 +6,25 @@ use App\Models\Role;
 use App\Models\WebPushSubscription;
 use App\Services\DiagnosticoOperativo;
 use App\Services\DiagnosticoWebPush;
+use App\Services\ReportePresasPollo;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
 
 class DiagnosticoController extends Controller
 {
-    public function index(Request $request, DiagnosticoOperativo $diagnostico): JsonResponse
+    public function index(Request $request, DiagnosticoOperativo $diagnostico, ReportePresasPollo $presas): JsonResponse
     {
         $datos = $request->validate([
-            'seccion' => ['required', Rule::in(DiagnosticoOperativo::SECCIONES)],
+            'seccion' => ['required', Rule::in([...DiagnosticoOperativo::SECCIONES, 'presas'])],
             'fecha' => ['required', 'date_format:Y-m-d', 'before_or_equal:today', 'after_or_equal:'.now()->subDays(14)->toDateString()],
         ]);
 
-        return response()->json($diagnostico->leer($datos['seccion'], $datos['fecha']))
+        $resultado = $datos['seccion'] === 'presas'
+            ? ['reporte' => $presas->consultar($datos['fecha'])]
+            : $diagnostico->leer($datos['seccion'], $datos['fecha']);
+
+        return response()->json($resultado)
             ->header('Cache-Control', 'no-store');
     }
 
