@@ -203,6 +203,7 @@ Route::middleware('jwt')->group(function () {
         Route::patch('servicio/detalles/{detalle}/confirmar', [ServicioController::class, 'confirmarDetalle']);
         Route::patch('servicio/detalles/{detalle}/desconfirmar', [ServicioController::class, 'desconfirmarDetalle']);
         Route::post('servicio/fichas/{orden}/entregar', [ServicioController::class, 'entregar']);
+        Route::post('servicio/fichas/{orden}/entregar-categoria', [ServicioController::class, 'entregarCategoria']);
         Route::post('servicio/fichas/{orden}/entregar-completa', [ServicioController::class, 'entregarCompleta']);
         Route::post('servicio/fichas/{orden}/deshacer-entrega', [ServicioController::class, 'deshacerEntrega']);
         Route::patch('servicio/fichas/{orden}/cubiertos', [ServicioController::class, 'actualizarCubiertos']);

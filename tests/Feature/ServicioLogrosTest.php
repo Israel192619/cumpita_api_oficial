@@ -435,6 +435,48 @@ class ServicioLogrosTest extends TestCase
   $this->assertTrue($s->estado($d)['servido']);
  }
 
+ public function test_entrega_de_subcategoria_es_atomica_y_publica_un_solo_evento(): void
+ {
+  $parrilla = EstacionTrabajo::create(['codigo' => 'PARRILLA', 'nombre' => 'Parrilla', 'activa' => true]);
+  $categoria = Categoria::create(['nombre' => 'Pescados']);
+  $pescado = Producto::create(['nombre' => 'Pescado', 'categoria_id' => $categoria->id, 'estacion_id' => $parrilla->id, 'precio' => 50]);
+  $pollo = Producto::create(['nombre' => 'Pollo', 'categoria_id' => Categoria::create(['nombre' => 'Pollos'])->id, 'estacion_id' => $parrilla->id, 'precio' => 35]);
+  $orden = $this->order(['estado' => 'preparando']);
+  $orden->asignacionesServicio()->create(['destino_entrega' => 'mesa', 'mesero_id' => $this->a->id]);
+  $orden->asignacionesServicio()->create(['destino_entrega' => 'llevar', 'mesero_id' => $this->b->id]);
+  $crear = fn (Producto $producto, string $destino, string $estado) => OrdenDetalle::create([
+   'orden_id' => $orden->id, 'producto_id' => $producto->id, 'estacion_id' => $parrilla->id,
+   'cantidad' => 1, 'precio_unitario' => $producto->precio, 'estado_cocina' => $estado, 'destino_entrega' => $destino,
+  ]);
+  $primero = $crear($pescado, 'mesa', 'listo_para_recoger');
+  $segundo = $crear($pescado, 'mesa', 'pendiente');
+  $externos = [$crear($pescado, 'llevar', 'listo_para_recoger'), $crear($pollo, 'mesa', 'listo_para_recoger')];
+  foreach ([$primero, $segundo, ...$externos] as $detalle) {
+   $detalle->estadosEstacion()->firstOrCreate(['estacion_id' => $parrilla->id], ['estado' => $detalle->estado_cocina]);
+  }
+  $ruta = '/api/servicio/fichas/'.$orden->id.'/entregar-categoria';
+  $datos = ['destino_entrega' => 'mesa', 'categoria_id' => $categoria->id, 'version' => (int) $orden->fresh()->version,
+   'detalle_ids' => [$primero->id, $segundo->id]];
+  $this->withToken(JWTAuth::fromUser($this->b))->postJson($ruta, $datos)->assertForbidden();
+  $this->withToken(JWTAuth::fromUser($this->a))->postJson($ruta, $datos)->assertConflict();
+  $colaboracion = app(\App\Services\ServicioColaboracionService::class);
+  $this->assertFalse($colaboracion->estado($primero->fresh())['servido']);
+
+  $segundo->estadosEstacion()->update(['estado' => 'listo_para_recoger']);
+  $this->postJson($ruta, $datos)->assertOk()->assertJsonPath('detalle_ids', $datos['detalle_ids']);
+  Event::assertDispatchedTimes(\App\Events\OrdenCocinaActualizadaEvent::class, 1);
+  Event::assertNotDispatched(\App\Events\ServicioFichaActualizadaEvent::class);
+  foreach ([$primero, $segundo] as $detalle) {
+   $this->assertSame($this->a->id, $colaboracion->estado($detalle->fresh())['entregado_por_id']);
+   $this->assertSame('servido', $detalle->estadosEstacion()->firstOrFail()->estado);
+  }
+  foreach ($externos as $detalle) $this->assertFalse($colaboracion->estado($detalle->fresh())['servido']);
+  $this->assertSame('preparando', $orden->fresh()->estado);
+  $this->assertSame(0, $this->total($this->a));
+  $this->patchJson('/api/servicio/detalles/'.$primero->id.'/desconfirmar')->assertOk();
+  $this->assertSame('listo_para_recoger', $primero->estadosEstacion()->firstOrFail()->estado);
+ }
+
  public function test_aviso_de_edicion_conserva_el_antes_y_despues_del_destino_correcto(): void
  {
   $orden = $this->order(['estado' => 'preparando']);
