@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\CobroDeliveryOffline;
 use App\Models\Orden;
 use App\Models\User;
 use App\Services\OrdenDestinoService;
@@ -60,7 +61,12 @@ class TableroDeliveryController extends Controller
             ];
         })->sortBy(fn (array $pedido) => $tarjetas->get($pedido['id'])?->posicion ?? PHP_INT_MAX)->values();
 
-        return response()->json(['ubicaciones' => $ubicaciones, 'pedidos' => $pedidos])
+        // Se revisan aunque la fecha del pedido ya no sea la que está viendo el mesero.
+        $cobros = CobroDeliveryOffline::query()->where('mesero_id', $mesero->id)
+            ->whereIn('estado', ['por_verificar', 'por_revisar'])->orderBy('created_at')->get()
+            ->map(fn (CobroDeliveryOffline $cobro) => $cobro->resumen());
+
+        return response()->json(['ubicaciones' => $ubicaciones, 'pedidos' => $pedidos, 'cobros_pendientes' => $cobros])
             ->header('Cache-Control', 'no-store');
     }
 
