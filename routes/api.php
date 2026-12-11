@@ -156,8 +156,6 @@ Route::middleware('jwt')->group(function () {
     });
 
     Route::middleware('access:caja')->group(function () {
-        Route::get('cajas/delivery-qr', [PagoOrdenController::class, 'listarQrDelivery']);
-        Route::post('cajas/delivery-qr/{cobro}/resolver', [PagoOrdenController::class, 'resolverQrDeliveryOffline'])->whereUuid('cobro');
         Route::get('cajas/actual', [CajaController::class, 'actual']);
         Route::get('cajas/invitacion-pendiente', [CajaController::class, 'invitacionPendiente']);
         Route::post('cajas/{caja}/invitacion/aceptar', [CajaController::class, 'aceptarInvitacion']);

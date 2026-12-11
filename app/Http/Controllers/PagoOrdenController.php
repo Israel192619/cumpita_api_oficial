@@ -49,7 +49,6 @@ class PagoOrdenController extends Controller
             'monto_recibido' => ['required', 'numeric', 'decimal:0,2', 'min:0.01', 'max:99999999.99'],
             'tipo_pago' => ['prohibited'],
         ]);
-        abort_if($request->input('metodo_pago') === 'qr', 422, 'Anota el QR para que caja verifique el ingreso.');
         $request->merge(['id_orden' => $orden, 'tipo_pago' => 'pago']);
 
         return $this->registrarPago($request, $delivery);
@@ -93,46 +92,15 @@ class PagoOrdenController extends Controller
                 'numero_orden' => $orden->numero_orden,
                 'cambio_devuelto' => $datos['metodo_pago'] === 'efectivo'
                     ? max(0, round($datos['monto_recibido'] - $datos['saldo_esperado'], 2)) : 0,
-                'estado' => 'por_verificar',
+                'estado' => 'registrando',
                 'huella' => $huella,
             ]);
 
-            return $datos['metodo_pago'] === 'efectivo'
-                ? $this->conciliarCobroOffline($request, $delivery, $cobro)
-                : $this->reciboCobroOffline($cobro);
+            return $this->conciliarCobroOffline($request, $delivery, $cobro);
         }, 3);
     }
 
-    public function listarQrDelivery()
-    {
-        $cobros = CobroDeliveryOffline::query()->where('metodo_pago', 'qr')
-            ->whereIn('estado', ['por_verificar', 'por_revisar'])
-            ->with('mesero:id,name')->orderByDesc('created_at')->get()
-            ->map(fn (CobroDeliveryOffline $cobro) => [
-                ...$cobro->resumen(), 'mesero' => $cobro->mesero?->name, 'anotado_en' => $cobro->created_at,
-            ]);
-
-        return response()->json($cobros)->header('Cache-Control', 'no-store');
-    }
-
-    public function resolverQrDeliveryOffline(Request $request, string $cobro, TableroDeliveryService $delivery)
-    {
-        // Estas acciones pertenecen a Caja y Administración, que pueden comprobar el abono.
-        $accion = $request->validate(['accion' => ['required', 'in:verificar,descartar']])['accion'];
-
-        return DB::transaction(function () use ($request, $delivery, $cobro, $accion) {
-            $pendiente = CobroDeliveryOffline::query()->where('metodo_pago', 'qr')->lockForUpdate()->findOrFail($cobro);
-            if ($pendiente->estado !== 'por_verificar') return $this->reciboCobroOffline($pendiente);
-            if ($accion === 'descartar') {
-                $pendiente->update(['estado' => 'descartado']);
-                return $this->reciboCobroOffline($pendiente);
-            }
-
-            return $this->conciliarCobroOffline($request, $delivery, $pendiente, desdeCaja: true);
-        }, 3);
-    }
-
-    private function conciliarCobroOffline(Request $request, TableroDeliveryService $delivery, CobroDeliveryOffline $cobro, bool $desdeCaja = false)
+    private function conciliarCobroOffline(Request $request, TableroDeliveryService $delivery, CobroDeliveryOffline $cobro)
     {
         if ($cobro->orden_id === null) {
             return $this->marcarCobroParaRevision($cobro, 'El pedido ya no está disponible.');
@@ -146,7 +114,7 @@ class PagoOrdenController extends Controller
             'monto_recibido' => $cobro->monto_recibido,
         ]);
         try {
-            $pago = $this->registrarPago($request, $delivery, $desdeCaja);
+            $pago = $this->registrarPago($request, $delivery);
         } catch (HttpExceptionInterface $error) {
             if (!in_array($error->getStatusCode(), [403, 404, 409, 422], true)) throw $error;
 
@@ -180,7 +148,7 @@ class PagoOrdenController extends Controller
         ])->header('Cache-Control', 'no-store');
     }
 
-    private function registrarPago(Request $request, ?TableroDeliveryService $delivery = null, bool $qrVerificadoEnCaja = false)
+    private function registrarPago(Request $request, ?TableroDeliveryService $delivery = null)
     {
         $request->validate([
             'id_orden'       => 'required|exists:ordenes,id',
@@ -191,10 +159,10 @@ class PagoOrdenController extends Controller
             'cambio_devuelto' => 'nullable|numeric',
         ]);
 
-        return DB::transaction(function () use ($request, $delivery, $qrVerificadoEnCaja) {
+        return DB::transaction(function () use ($request, $delivery) {
 
             $orden = Orden::lockForUpdate()->findOrFail($request->id_orden);
-            if (!$qrVerificadoEnCaja) $delivery?->verificarPedido($orden, $request->user('api'));
+            $delivery?->verificarPedido($orden, $request->user('api'));
             abort_if($orden->estado === 'cancelado', 422,
                 'No se pueden registrar pagos en una orden cancelada.');
             $cajaId = null;
@@ -375,11 +343,6 @@ class PagoOrdenController extends Controller
             'pagos.*.monto_aplicado' => ['required', 'numeric', 'min:0.01'],
             'pagos.*.monto_recibido' => ['nullable', 'numeric', 'min:0.01'],
         ]);
-
-        if ($delivery) {
-            abort_if(collect($data['pagos'])->contains('metodo_pago', 'qr'), 422,
-                'Anota el QR por separado para que caja verifique el ingreso.');
-        }
 
         return DB::transaction(function () use ($data, $request, $delivery) {
             $orden = Orden::lockForUpdate()->findOrFail($data['id_orden']);

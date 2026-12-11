@@ -240,15 +240,9 @@ class TableroDeliveryTest extends TestCase
         $this->postJson($url, $efectivo)->assertUnprocessable();
         $this->postJson($url, [...$efectivo, 'metodo_pago' => 'qr', 'monto_recibido' => 51])->assertUnprocessable();
         $this->postJson($url, [...$efectivo, 'metodo_pago' => 'qr', 'tipo_pago' => 'devolucion'])->assertUnprocessable();
-        $this->postJson($url, [...$efectivo, 'metodo_pago' => 'qr'])->assertUnprocessable();
-        $qr = $this->postJson('/api/servicio/delivery/cobros-sin-conexion', [
-            ...$efectivo, 'id' => (string) Str::uuid(), 'orden_id' => $pedido, 'metodo_pago' => 'qr',
-        ])->assertOk()->json('cobro');
-        $this->ingresar($cajero);
-        $this->postJson('/api/cajas/delivery-qr/'.$qr['id'].'/resolver', ['accion' => 'verificar'])
-            ->assertOk()->assertJsonPath('saldo_pendiente', 30);
-        $this->ingresar($mesero);
+        $this->postJson($url, [...$efectivo, 'metodo_pago' => 'qr'])->assertCreated()->assertJsonPath('saldo_pendiente', 30);
         $this->getJson('/api/servicio/delivery?fecha='.today()->toDateString())->assertJsonPath('pedidos.0.pago', 'parcial');
+        $this->postJson($url, [...$efectivo, 'metodo_pago' => 'qr'])->assertConflict();
         $this->postJson('/api/pagos-ordenes', ['id_orden' => $pedido, 'tipo_pago' => 'pago', ...$efectivo])->assertForbidden();
 
         $this->ingresar($admin);
@@ -267,25 +261,19 @@ class TableroDeliveryTest extends TestCase
         $this->getJson($url)->assertForbidden();
     }
 
-    public function test_cobro_dividido_de_mesero_solo_admite_efectivo_y_respeta_al_titular(): void
+    public function test_cobro_dividido_respeta_titular_de_delivery_y_registra_una_sola_operacion(): void
     {
         $mesero = $this->usuario('Mesero', true);
         $otro = $this->usuario('Mesero', true);
-        $cajero = $this->usuario('Cajero');
         $pedido = $this->pedido($mesero);
-        Caja::create(['user_id' => $cajero->id, 'estado' => 'abierta', 'fecha_apertura' => now(), 'monto_apertura' => 50]);
-        DB::table('servicio_delivery_configuracion')->insert(['id' => 1, 'caja_responsable_id' => $cajero->id]);
         $url = "/api/servicio/delivery/tarjetas/$pedido/cobro-dividido";
-        $partes = [
-            ['metodo_pago' => 'efectivo', 'monto_aplicado' => 15, 'monto_recibido' => 15],
-            ['metodo_pago' => 'efectivo', 'monto_aplicado' => 35, 'monto_recibido' => 35],
-        ];
-        $datos = ['saldo_esperado' => 50, 'pagos' => $partes];
+        $datos = ['saldo_esperado' => 50, 'pagos' => [
+            ['metodo_pago' => 'qr', 'monto_aplicado' => 15],
+            ['metodo_pago' => 'qr', 'monto_aplicado' => 35],
+        ]];
         $this->ingresar($otro);
         $this->postJson($url, $datos)->assertForbidden();
         $this->ingresar($mesero);
-        $this->postJson($url, [...$datos, 'pagos' => [$partes[0], [...$partes[1], 'metodo_pago' => 'qr']]])
-            ->assertUnprocessable();
         $this->postJson($url, $datos)->assertCreated()->assertJsonPath('saldo_pendiente', 0);
         $this->postJson($url, $datos)->assertConflict();
         $this->assertDatabaseCount('pagos_ordenes', 2);
@@ -312,47 +300,32 @@ class TableroDeliveryTest extends TestCase
             'caja_id' => $caja->id, 'monto_pagado' => 50, 'cambio_devuelto' => 10]);
     }
 
-    public function test_qr_solo_se_verifica_desde_caja_y_se_registra_una_vez(): void
+    public function test_qr_offline_se_aplica_al_sincronizar_y_su_reintento_no_duplica_el_pago(): void
     {
         $mesero = $this->usuario('Mesero', true);
-        $cajero = $this->usuario('Cajero');
-        $admin = $this->usuario('Administrador');
+        $otro = $this->usuario('Mesero', true);
         $pedido = $this->pedido($mesero);
-        $this->ingresar($mesero);
         $url = '/api/servicio/delivery/cobros-sin-conexion';
-        $caja = '/api/cajas/delivery-qr';
         $cobro = ['id' => (string) Str::uuid(), 'orden_id' => $pedido, 'metodo_pago' => 'qr',
             'saldo_esperado' => 50, 'monto_recibido' => 20, 'referencia' => 'operación de prueba'];
 
-        $this->postJson($url, $cobro)->assertOk()->assertJsonPath('cobro.estado', 'por_verificar');
-        $this->postJson($url, $cobro)->assertOk()->assertJsonPath('cobro.estado', 'por_verificar');
-        $this->getJson('/api/servicio/delivery?fecha='.today()->subDay()->toDateString())
-            ->assertOk()->assertJsonPath('cobros_pendientes.0.id', $cobro['id']);
-        $this->assertDatabaseCount('pagos_ordenes', 0);
-        $resolver = $caja.'/'.$cobro['id'].'/resolver';
-        $this->getJson($caja)->assertForbidden();
-        $this->postJson($resolver, ['accion' => 'verificar'])->assertForbidden();
-        $this->postJson($url.'/'.$cobro['id'].'/resolver', ['accion' => 'verificar'])->assertNotFound();
-
-        $this->ingresar($cajero);
-        $this->getJson($caja)->assertOk()->assertJsonPath('0.mesero', $mesero->name);
-        $this->postJson($resolver, ['accion' => 'verificar'])->assertOk()->assertJsonPath('saldo_pendiente', 30);
-        $this->postJson($resolver, ['accion' => 'verificar'])->assertOk()->assertJsonPath('cobro.estado', 'registrado');
-        $this->assertDatabaseHas('pagos_ordenes', ['id_orden' => $pedido, 'user_id' => $cajero->id, 'metodo_pago' => 'qr']);
-
+        $this->ingresar($otro);
+        $this->postJson($url, $cobro)->assertForbidden();
         $this->ingresar($mesero);
-        $otroQr = [...$cobro, 'id' => (string) Str::uuid(), 'saldo_esperado' => 30];
-        $this->postJson($url, $otroQr)->assertOk();
-        $this->ingresar($admin);
-        $this->postJson($caja.'/'.$otroQr['id'].'/resolver', ['accion' => 'descartar'])
-            ->assertOk()->assertJsonPath('cobro.estado', 'descartado');
+        $this->postJson($url, $cobro)->assertOk()->assertJsonPath('cobro.estado', 'registrado')
+            ->assertJsonPath('saldo_pendiente', 30);
+        $this->postJson($url, $cobro)->assertOk()->assertJsonPath('cobro.estado', 'registrado')
+            ->assertJsonPath('saldo_pendiente', 30);
+        $this->getJson('/api/servicio/delivery?fecha='.today()->toDateString())
+            ->assertOk()->assertJsonCount(0, 'cobros_pendientes')->assertJsonPath('pedidos.0.pago', 'parcial');
         $this->assertDatabaseCount('pagos_ordenes', 1);
+        $this->assertDatabaseHas('pagos_ordenes', ['id_orden' => $pedido, 'user_id' => $mesero->id,
+            'caja_id' => null, 'metodo_pago' => 'qr', 'monto_pagado' => 20]);
     }
 
     public function test_cobros_offline_con_saldo_distinto_o_sin_caja_se_guardan_para_revision(): void
     {
         $mesero = $this->usuario('Mesero', true);
-        $cajero = $this->usuario('Cajero');
         $pedido = $this->pedido($mesero);
         $this->ingresar($mesero);
         $url = '/api/servicio/delivery/cobros-sin-conexion';
@@ -363,13 +336,13 @@ class TableroDeliveryTest extends TestCase
         $this->assertDatabaseCount('pagos_ordenes', 0);
 
         $qr = [...$efectivo, 'id' => (string) Str::uuid(), 'metodo_pago' => 'qr', 'monto_recibido' => 50];
-        $this->postJson($url, $qr)->assertOk();
-        $this->ingresar($cajero);
-        $this->postJson('/api/pagos-ordenes', [
-            'id_orden' => $pedido, 'tipo_pago' => 'pago', 'metodo_pago' => 'qr', 'monto_recibido' => 50,
+        $this->postJson("/api/servicio/delivery/tarjetas/$pedido/cobro", [
+            'saldo_esperado' => 50, 'metodo_pago' => 'qr', 'monto_recibido' => 50,
         ])->assertCreated();
-        $this->postJson('/api/cajas/delivery-qr/'.$qr['id'].'/resolver', ['accion' => 'verificar'])
-            ->assertOk()->assertJsonPath('cobro.estado', 'por_revisar')->assertJsonPath('cobro.monto_recibido', 50);
+        $this->postJson($url, $qr)->assertOk()
+            ->assertJsonPath('cobro.estado', 'por_revisar')->assertJsonPath('cobro.monto_recibido', 50);
+        $this->getJson('/api/servicio/delivery?fecha='.today()->subDay()->toDateString())
+            ->assertOk()->assertJsonCount(2, 'cobros_pendientes');
         $this->assertDatabaseCount('pagos_ordenes', 1);
     }
 

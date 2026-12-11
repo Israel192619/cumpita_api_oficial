@@ -3,7 +3,6 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class CobroDeliveryOffline extends Model
 {
@@ -15,11 +14,6 @@ class CobroDeliveryOffline extends Model
         'id', 'mesero_id', 'orden_id', 'numero_orden', 'metodo_pago', 'saldo_esperado',
         'monto_recibido', 'cambio_devuelto', 'referencia', 'estado', 'motivo', 'huella', 'pago_id',
     ];
-
-    public function mesero(): BelongsTo
-    {
-        return $this->belongsTo(User::class, 'mesero_id');
-    }
 
     public function resumen(): array
     {
