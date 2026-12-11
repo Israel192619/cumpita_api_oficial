@@ -156,6 +156,8 @@ Route::middleware('jwt')->group(function () {
     });
 
     Route::middleware('access:caja')->group(function () {
+        Route::get('cajas/delivery-qr', [PagoOrdenController::class, 'listarQrDelivery']);
+        Route::post('cajas/delivery-qr/{cobro}/resolver', [PagoOrdenController::class, 'resolverQrDeliveryOffline'])->whereUuid('cobro');
         Route::get('cajas/actual', [CajaController::class, 'actual']);
         Route::get('cajas/invitacion-pendiente', [CajaController::class, 'invitacionPendiente']);
         Route::post('cajas/{caja}/invitacion/aceptar', [CajaController::class, 'aceptarInvitacion']);
@@ -182,7 +184,6 @@ Route::middleware('jwt')->group(function () {
             Route::get('/', [\App\Http\Controllers\TableroDeliveryController::class, 'index']);
             Route::post('ubicaciones', [\App\Http\Controllers\TableroDeliveryController::class, 'crearUbicacion']);
             Route::post('cobros-sin-conexion', [PagoOrdenController::class, 'guardarCobroDeliveryOffline']);
-            Route::post('cobros-sin-conexion/{cobro}/resolver', [PagoOrdenController::class, 'resolverQrDeliveryOffline'])->whereUuid('cobro');
             Route::post('sincronizar', [\App\Http\Controllers\TableroDeliveryController::class, 'sincronizar']);
             Route::patch('tarjetas/{orden}', [\App\Http\Controllers\TableroDeliveryController::class, 'actualizarTarjeta'])->whereNumber('orden');
             Route::get('tarjetas/{orden}/productos', [\App\Http\Controllers\TableroDeliveryController::class, 'productos'])->whereNumber('orden');
