@@ -475,6 +475,77 @@ class TableroDeliveryTest extends TestCase
         $this->assertDatabaseCount('pagos_ordenes', 1);
     }
 
+    public function test_anotacion_mixta_no_cobra_y_solo_se_liquida_con_el_pago_real_de_ambos_metodos(): void
+    {
+        $mesero = $this->usuario('Mesero', true);
+        $otro = $this->usuario('Mesero', true);
+        $cajero = $this->usuario('Cajero');
+        $pedido = $this->pedido($mesero);
+        $caja = Caja::create(['user_id' => $cajero->id, 'estado' => 'abierta', 'fecha_apertura' => now(), 'monto_apertura' => 0]);
+        DB::table('servicio_delivery_configuracion')->insert(['id' => 1, 'caja_responsable_id' => $cajero->id]);
+        $this->ingresar($mesero);
+        $url = '/api/servicio/delivery/sincronizar';
+        $tablero = '/api/servicio/delivery?fecha='.today()->toDateString();
+        $real = "/api/servicio/delivery/tarjetas/$pedido/cobro";
+        $anotacion = [
+            'id' => (string) Str::uuid(), 'tipo' => 'anotacion_cobro', 'orden_id' => $pedido,
+            'revision_base' => null, 'efectivo' => true, 'qr' => true,
+            'efectivo_centavos' => null, 'qr_centavos' => null, 'saldo_centavos' => 5000,
+        ];
+        $this->postJson($url, $anotacion)->assertOk();
+        $this->postJson($url, $anotacion)->assertOk();
+        $this->getJson($tablero)->assertJsonPath('pedidos.0.pago', 'pendiente')
+            ->assertJsonPath('pedidos.0.anotacion_cobro.efectivo', true)->assertJsonPath('pedidos.0.anotacion_cobro.qr', true);
+        $this->assertDatabaseCount('pagos_ordenes', 0);
+
+        $montos = [...$anotacion, 'id' => (string) Str::uuid(), 'revision_base' => $anotacion['id'],
+            'efectivo_centavos' => 1500, 'qr_centavos' => 3500];
+        $this->ingresar($otro);
+        $this->postJson($url, $montos)->assertForbidden();
+        $this->ingresar($mesero);
+        $this->postJson($url, [...$montos, 'qr_centavos' => 5000])->assertUnprocessable();
+        $this->postJson($url, $montos)->assertOk();
+        $this->postJson($url, [...$montos, 'id' => (string) Str::uuid()])->assertConflict();
+        $this->postJson($real, [
+            'saldo_esperado' => 50, 'metodo_pago' => 'qr', 'monto_recibido' => 50, 'revision_anotacion' => $montos['id'],
+        ])->assertUnprocessable();
+        $this->assertDatabaseCount('pagos_ordenes', 0);
+        $this->assertDatabaseHas('servicio_delivery_anotaciones_cobro', ['revision' => $montos['id']]);
+
+        $dividido = ['saldo_esperado' => 50, 'revision_anotacion' => $montos['id'], 'pagos' => [
+            ['metodo_pago' => 'efectivo', 'monto_aplicado' => 15, 'monto_recibido' => 20],
+            ['metodo_pago' => 'qr', 'monto_aplicado' => 35],
+        ]];
+        $this->postJson($real.'-dividido', [...$dividido, 'revision_anotacion' => $anotacion['id']])->assertConflict();
+        $this->postJson($real.'-dividido', $dividido)->assertCreated()->assertJsonPath('saldo_pendiente', 0);
+        $this->postJson($real.'-dividido', $dividido)->assertConflict();
+        $this->assertDatabaseCount('pagos_ordenes', 2);
+        $this->assertDatabaseHas('pagos_ordenes', ['id_orden' => $pedido, 'caja_id' => $caja->id,
+            'metodo_pago' => 'efectivo', 'monto_pagado' => 15, 'cambio_devuelto' => 5]);
+        $this->getJson($tablero)->assertJsonPath('pedidos.0.anotacion_cobro', null)->assertJsonPath('pedidos.0.pago', 'pagado');
+    }
+
+    public function test_anotacion_parcial_se_liquida_sin_marcar_pagado_el_saldo_restante(): void
+    {
+        $mesero = $this->usuario('Mesero', true);
+        $pedido = $this->pedido($mesero);
+        $this->ingresar($mesero);
+        $revision = (string) Str::uuid();
+        $this->postJson('/api/servicio/delivery/sincronizar', [
+            'id' => $revision, 'tipo' => 'anotacion_cobro', 'orden_id' => $pedido, 'revision_base' => null,
+            'efectivo' => false, 'qr' => true, 'efectivo_centavos' => null, 'qr_centavos' => 2000, 'saldo_centavos' => 5000,
+        ])->assertOk();
+        $url = "/api/servicio/delivery/tarjetas/$pedido/cobro";
+        $this->postJson($url, [
+            'saldo_esperado' => 50, 'metodo_pago' => 'qr', 'monto_recibido' => 10, 'revision_anotacion' => $revision,
+        ])->assertUnprocessable();
+        $this->postJson($url, [
+            'saldo_esperado' => 50, 'metodo_pago' => 'qr', 'monto_recibido' => 20, 'revision_anotacion' => $revision,
+        ])->assertCreated()->assertJsonPath('saldo_pendiente', 30);
+        $this->getJson('/api/servicio/delivery?fecha='.today()->toDateString())
+            ->assertJsonPath('pedidos.0.pago', 'parcial')->assertJsonPath('pedidos.0.anotacion_cobro', null);
+    }
+
     private function usuario(string $rol, bool $seleccionado = false): User
     {
         return User::factory()->create([

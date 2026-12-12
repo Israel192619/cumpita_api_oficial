@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\CobroDeliveryOffline;
 use App\Models\Orden;
 use App\Models\User;
+use App\Services\AnotacionesCobroDelivery;
 use App\Services\OrdenDestinoService;
 use App\Services\ServicioColaboracionService;
 use App\Services\TableroDeliveryService;
@@ -36,11 +37,12 @@ class TableroDeliveryController extends Controller
             ->filter(fn (Orden $orden) => $delivery->esResponsable($orden, $mesero));
         $tarjetas = DB::table('servicio_delivery_tarjetas')->whereIn('orden_id', $ordenes->modelKeys())->get()->keyBy('orden_id');
         $recuerdos = $this->ubicaciones->recuerdos($mesero->id, $fecha, $ordenes->pluck('cliente_id'));
+        $anotaciones = app(AnotacionesCobroDelivery::class)->paraPedidos($mesero->id, $ordenes->modelKeys());
         $comentarios = DB::table('servicio_delivery_comentarios')->whereIn('orden_id', $ordenes->modelKeys())
             ->orderBy('created_at')->orderBy('id')->get(['orden_id', 'id', 'texto'])->groupBy('orden_id');
         $destinos = app(OrdenDestinoService::class);
         $colaboracion = app(ServicioColaboracionService::class);
-        $pedidos = $ordenes->map(function (Orden $orden) use ($tarjetas, $ubicaciones, $catalogo, $recuerdos, $comentarios, $destinos, $colaboracion) {
+        $pedidos = $ordenes->map(function (Orden $orden) use ($tarjetas, $ubicaciones, $catalogo, $recuerdos, $comentarios, $anotaciones, $destinos, $colaboracion) {
             $tarjeta = $tarjetas->get($orden->id);
             $ubicacion = $tarjeta?->ubicacion_id;
             $recuerdo = $this->recuerdoDeTarjeta($tarjeta, $catalogo) ?? $recuerdos->get($orden->cliente_id);
@@ -61,6 +63,7 @@ class TableroDeliveryController extends Controller
                     'posicion' => $recuerdo->posicion === null ? null : (int) $recuerdo->posicion,
                     'archivada' => (bool) $referencia->archivada,
                 ] : null,
+                'anotacion_cobro' => $anotaciones->get($orden->id),
                 'platos_devueltos' => (bool) $tarjeta?->platos_devueltos,
                 'comentarios' => $comentarios->get($orden->id, collect())->map(fn ($nota) => [
                     'id' => $nota->id, 'texto' => $nota->texto,
@@ -88,7 +91,7 @@ class TableroDeliveryController extends Controller
         $delivery->verificarMesero($mesero);
         $cabecera = $request->validate([
             'id' => ['required', 'uuid'],
-            'tipo' => ['required', 'in:ubicacion,renombrar,eliminar_ubicacion,restaurar_ubicacion,recorrido_ubicacion,preferencia_ultima_vez,ultima_vez,mover,ordenar,ordenar_grupo,platos,comentario'],
+            'tipo' => ['required', 'in:ubicacion,renombrar,eliminar_ubicacion,restaurar_ubicacion,recorrido_ubicacion,preferencia_ultima_vez,ultima_vez,mover,ordenar,ordenar_grupo,platos,comentario,anotacion_cobro'],
         ]);
         $datos = $request->validate(match ($cabecera['tipo']) {
             'ubicacion' => ['nombre' => ['required', 'string', 'max:60'], 'fecha' => ['sometimes', 'date_format:Y-m-d']],
@@ -121,6 +124,13 @@ class TableroDeliveryController extends Controller
             ],
             'mover' => ['orden_id' => ['required', 'integer'], 'ubicacion_id' => ['present', 'nullable', 'integer']],
             'platos' => ['orden_id' => ['required', 'integer'], 'platos_devueltos' => ['required', 'boolean']],
+            'anotacion_cobro' => [
+                'revision_base' => ['present', 'nullable', 'uuid'],
+                'orden_id' => ['required', 'integer'], 'efectivo' => ['required', 'boolean'], 'qr' => ['required', 'boolean'],
+                'efectivo_centavos' => ['present', 'nullable', 'integer', 'min:1', 'max:9999999999'],
+                'qr_centavos' => ['present', 'nullable', 'integer', 'min:1', 'max:9999999999'],
+                'saldo_centavos' => ['required', 'integer', 'min:0', 'max:9999999999'],
+            ],
             'comentario' => ['orden_id' => ['required', 'integer'], 'texto' => ['required', 'string', 'max:500']],
         });
 
@@ -167,7 +177,9 @@ class TableroDeliveryController extends Controller
             } else {
                 $orden = Orden::query()->lockForUpdate()->findOrFail($datos['orden_id']);
                 $delivery->verificarPedido($orden, $actual);
-                if ($cabecera['tipo'] === 'comentario') {
+                if ($cabecera['tipo'] === 'anotacion_cobro') {
+                    app(AnotacionesCobroDelivery::class)->guardar($orden, $actual->id, $cabecera['id'], $datos);
+                } elseif ($cabecera['tipo'] === 'comentario') {
                     DB::table('servicio_delivery_comentarios')->insert([
                         'id' => $cabecera['id'], 'orden_id' => $orden->id, 'mesero_id' => $actual->id,
                         'texto' => $datos['texto'], 'created_at' => now(),
