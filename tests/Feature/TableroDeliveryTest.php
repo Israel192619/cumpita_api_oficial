@@ -331,6 +331,35 @@ class TableroDeliveryTest extends TestCase
         $this->getJson('/api/servicio/delivery?fecha='.$ayer)->assertJsonPath('ubicaciones.0.recorrido.puntos', $puntos);
     }
 
+    public function test_el_recorrido_conserva_su_salida_si_cambia_la_ubicacion_del_restaurante(): void
+    {
+        $this->ingresar($this->usuario('Mesero', true));
+        $fecha = today()->toDateString();
+        $tablero = '/api/servicio/delivery?fecha='.$fecha;
+        $sincronizar = '/api/servicio/delivery/sincronizar';
+        $restaurante = ['latitud' => -17.3936, 'longitud' => -66.157];
+        $this->getJson($tablero)->assertOk()->assertJsonPath('origen_restaurante', null);
+        DB::table('ubicacion_restaurante')->insert(['id' => 1, ...$restaurante]);
+        $this->getJson($tablero)->assertOk()->assertJsonPath('origen_restaurante', $restaurante);
+
+        $id = $this->postJson($sincronizar, [
+            'id' => (string) Str::uuid(), 'tipo' => 'ubicacion', 'fecha' => $fecha, 'nombre' => 'Centro',
+        ])->assertOk()->json('ubicacion.id');
+        $puntos = [
+            [...$restaurante, 'es_origen_restaurante' => true],
+            ['latitud' => -17.3952, 'longitud' => -66.1589],
+        ];
+        $this->postJson($sincronizar, [
+            'id' => (string) Str::uuid(), 'tipo' => 'recorrido_ubicacion', 'fecha' => $fecha, 'ubicacion_id' => $id, 'puntos' => $puntos,
+        ])->assertOk();
+
+        $nuevaSalida = ['latitud' => -17.402, 'longitud' => -66.163];
+        DB::table('ubicacion_restaurante')->where('id', 1)->update($nuevaSalida);
+        $this->getJson($tablero)->assertOk()
+            ->assertJsonPath('origen_restaurante', $nuevaSalida)
+            ->assertJsonPath('ubicaciones.0.recorrido.puntos', $puntos);
+    }
+
     public function test_mueve_un_grupo_en_orden_sin_separarlo_ni_aplicar_parcialmente(): void
     {
         $mesero = $this->usuario('Mesero', true);
