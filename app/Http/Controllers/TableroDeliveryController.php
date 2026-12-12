@@ -126,9 +126,8 @@ class TableroDeliveryController extends Controller
             'platos' => ['orden_id' => ['required', 'integer'], 'platos_devueltos' => ['required', 'boolean']],
             'anotacion_cobro' => [
                 'revision_base' => ['present', 'nullable', 'uuid'],
-                'orden_id' => ['required', 'integer'], 'efectivo' => ['required', 'boolean'], 'qr' => ['required', 'boolean'],
-                'efectivo_centavos' => ['present', 'nullable', 'integer', 'min:1', 'max:9999999999'],
-                'qr_centavos' => ['present', 'nullable', 'integer', 'min:1', 'max:9999999999'],
+                'orden_id' => ['required', 'integer'], 'recibido' => ['required', 'boolean'],
+                'monto_centavos' => ['required', 'integer', 'min:0', 'max:9999999999'],
                 'saldo_centavos' => ['required', 'integer', 'min:0', 'max:9999999999'],
             ],
             'comentario' => ['orden_id' => ['required', 'integer'], 'texto' => ['required', 'string', 'max:500']],

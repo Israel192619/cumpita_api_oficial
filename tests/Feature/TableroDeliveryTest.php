@@ -475,7 +475,7 @@ class TableroDeliveryTest extends TestCase
         $this->assertDatabaseCount('pagos_ordenes', 1);
     }
 
-    public function test_anotacion_mixta_no_cobra_y_solo_se_liquida_con_el_pago_real_de_ambos_metodos(): void
+    public function test_anotar_pago_con_un_importe_separado_y_conciliar_un_cobro_dividido(): void
     {
         $mesero = $this->usuario('Mesero', true);
         $otro = $this->usuario('Mesero', true);
@@ -489,25 +489,24 @@ class TableroDeliveryTest extends TestCase
         $real = "/api/servicio/delivery/tarjetas/$pedido/cobro";
         $anotacion = [
             'id' => (string) Str::uuid(), 'tipo' => 'anotacion_cobro', 'orden_id' => $pedido,
-            'revision_base' => null, 'efectivo' => true, 'qr' => true,
-            'efectivo_centavos' => null, 'qr_centavos' => null, 'saldo_centavos' => 5000,
+            'revision_base' => null, 'recibido' => true, 'monto_centavos' => 5000, 'saldo_centavos' => 5000,
         ];
         $this->postJson($url, $anotacion)->assertOk();
         $this->postJson($url, $anotacion)->assertOk();
         $this->getJson($tablero)->assertJsonPath('pedidos.0.pago', 'pendiente')
-            ->assertJsonPath('pedidos.0.anotacion_cobro.efectivo', true)->assertJsonPath('pedidos.0.anotacion_cobro.qr', true);
+            ->assertJsonPath('pedidos.0.anotacion_cobro.monto_centavos', 5000);
         $this->assertDatabaseCount('pagos_ordenes', 0);
 
         $montos = [...$anotacion, 'id' => (string) Str::uuid(), 'revision_base' => $anotacion['id'],
-            'efectivo_centavos' => 1500, 'qr_centavos' => 3500];
+            'monto_centavos' => 5000];
         $this->ingresar($otro);
         $this->postJson($url, $montos)->assertForbidden();
         $this->ingresar($mesero);
-        $this->postJson($url, [...$montos, 'qr_centavos' => 5000])->assertUnprocessable();
+        $this->postJson($url, [...$montos, 'monto_centavos' => 6000])->assertUnprocessable();
         $this->postJson($url, $montos)->assertOk();
         $this->postJson($url, [...$montos, 'id' => (string) Str::uuid()])->assertConflict();
         $this->postJson($real, [
-            'saldo_esperado' => 50, 'metodo_pago' => 'qr', 'monto_recibido' => 50, 'revision_anotacion' => $montos['id'],
+            'saldo_esperado' => 50, 'metodo_pago' => 'qr', 'monto_recibido' => 45, 'revision_anotacion' => $montos['id'],
         ])->assertUnprocessable();
         $this->assertDatabaseCount('pagos_ordenes', 0);
         $this->assertDatabaseHas('servicio_delivery_anotaciones_cobro', ['revision' => $montos['id']]);
@@ -533,7 +532,7 @@ class TableroDeliveryTest extends TestCase
         $revision = (string) Str::uuid();
         $this->postJson('/api/servicio/delivery/sincronizar', [
             'id' => $revision, 'tipo' => 'anotacion_cobro', 'orden_id' => $pedido, 'revision_base' => null,
-            'efectivo' => false, 'qr' => true, 'efectivo_centavos' => null, 'qr_centavos' => 2000, 'saldo_centavos' => 5000,
+            'recibido' => true, 'monto_centavos' => 2000, 'saldo_centavos' => 5000,
         ])->assertOk();
         $url = "/api/servicio/delivery/tarjetas/$pedido/cobro";
         $this->postJson($url, [

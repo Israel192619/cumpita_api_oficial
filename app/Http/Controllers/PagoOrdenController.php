@@ -270,9 +270,7 @@ class PagoOrdenController extends Controller
 
             if ($revisionAnotacion !== null) {
                 app(AnotacionesCobroDelivery::class)->conciliar($orden->id, (int) auth('api')->id(),
-                    $revisionAnotacion, [
-                        ['metodo_pago' => $request->metodo_pago, 'monto_aplicado' => $montoAbonado],
-                    ]);
+                    $revisionAnotacion, $montoAbonado);
             }
             $pago = PagoOrden::create([
                 'id_orden'        => $orden->id,
@@ -396,7 +394,7 @@ class PagoOrdenController extends Controller
 
             if ($delivery && $request->filled('revision_anotacion')) {
                 app(AnotacionesCobroDelivery::class)->conciliar($orden->id, (int) auth('api')->id(),
-                    $request->input('revision_anotacion'), $partes->all());
+                    $request->input('revision_anotacion'), $totalAplicado);
             }
             $pagos = $partes->map(fn (array $parte) => PagoOrden::create([
                 'id_orden' => $orden->id,

@@ -12,10 +12,7 @@ return new class extends Migration
             $table->foreignId('orden_id')->constrained('ordenes')->cascadeOnDelete();
             $table->foreignId('mesero_id')->constrained('users')->cascadeOnDelete();
             $table->uuid('revision');
-            $table->boolean('efectivo');
-            $table->boolean('qr');
-            $table->unsignedBigInteger('efectivo_centavos')->nullable();
-            $table->unsignedBigInteger('qr_centavos')->nullable();
+            $table->unsignedBigInteger('monto_centavos');
             $table->unsignedBigInteger('saldo_centavos');
             $table->primary(['orden_id', 'mesero_id']);
         });
