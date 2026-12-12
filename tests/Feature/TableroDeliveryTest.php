@@ -230,11 +230,14 @@ class TableroDeliveryTest extends TestCase
         $manual = $this->pedido($mesero, ['cliente_id' => $clienteA]);
         $nuevo = $this->pedido($mesero);
         $this->patchJson("/api/servicio/delivery/tarjetas/$manual", ['ubicacion_id' => $centro])->assertNoContent();
-        $op = ['id' => (string) Str::uuid(), 'tipo' => 'ultima_vez', 'fecha' => $hoy,
-            'ordenes' => [$nuevoA, $nuevoB, $manual, $nuevo]];
+        $primera = ['id' => (string) Str::uuid(), 'tipo' => 'ultima_vez', 'fecha' => $hoy,
+            'ordenes' => [$nuevoA, $manual, $nuevo]];
+        $this->postJson($url, $primera)->assertOk()
+            ->assertJsonPath('ubicaciones_aplicadas.0.orden_columna', [$manual, $nuevoA]);
+        $op = [...$primera, 'id' => (string) Str::uuid(), 'ordenes' => [$nuevoB]];
         foreach (range(1, 2) as $intento) {
             $this->postJson($url, $op)->assertOk()->assertJsonPath('ubicaciones_aplicadas', [
-                ['ubicacion_id' => $centro, 'ordenes' => [$nuevoB, $nuevoA]],
+                ['ubicacion_id' => $centro, 'ordenes' => [$nuevoB], 'orden_columna' => [$manual, $nuevoB, $nuevoA]],
             ]);
         }
         $this->getJson('/api/servicio/delivery?fecha='.$hoy)->assertOk()

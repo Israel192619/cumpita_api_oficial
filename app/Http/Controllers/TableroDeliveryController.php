@@ -286,28 +286,48 @@ class TableroDeliveryController extends Controller
         $fecha = $datos['fecha'];
         $catalogo = $this->ubicaciones->paraFecha($mesero->id, $fecha);
         $ubicaciones = $catalogo->reject(fn ($item) => $item->archivada);
-        $pedidos = $delivery->pedidos($mesero, $fecha)->whereKey($datos['ordenes'])
+        $pedidos = $delivery->pedidos($mesero, $fecha)
             ->with(['detalles', 'asignacionesServicio'])->orderBy('id')->lockForUpdate()->get()
             ->filter(fn (Orden $pedido) => $delivery->esResponsable($pedido, $mesero));
         $tarjetas = DB::table('servicio_delivery_tarjetas')->whereIn('orden_id', $pedidos->modelKeys())->get()->keyBy('orden_id');
         $recuerdos = $this->ubicaciones->recuerdos($mesero->id, $fecha, $pedidos->pluck('cliente_id'));
+        $solicitadas = array_fill_keys($datos['ordenes'], true);
+        $existentes = [];
         $destinos = [];
+        $prioridad = [];
         foreach ($pedidos as $pedido) {
-            $tarjeta = $tarjetas->get($pedido->id);
+            $id = $pedido->id;
+            $tarjeta = $tarjetas->get($id);
             $recuerdo = $this->recuerdoDeTarjeta($tarjeta, $catalogo) ?? $recuerdos->get($pedido->cliente_id);
             $actual = $tarjeta?->ubicacion_id;
-            $acomodada = $actual === null ? $tarjeta?->ubicacion_manual : $ubicaciones->has($actual);
-            if ($acomodada || !$recuerdo || !$ubicaciones->has($recuerdo->ubicacion_id)) continue;
-            $destinos[$recuerdo->ubicacion_id][$pedido->id] = $recuerdo->posicion ?? PHP_INT_MAX;
+            $prioridad[$id] = $actual === null || (int) $recuerdo?->ubicacion_id === (int) $actual
+                || !$ubicaciones->has($actual) ? ($recuerdo?->posicion ?? PHP_INT_MAX) : PHP_INT_MAX;
+            if ($actual !== null && $ubicaciones->has($actual)) {
+                $existentes[$actual][$id] = $tarjeta->posicion ?? PHP_INT_MAX;
+                continue;
+            }
+            if (!isset($solicitadas[$id]) || ($actual === null && $tarjeta?->ubicacion_manual)
+                || !$recuerdo || !$ubicaciones->has($recuerdo->ubicacion_id)) continue;
+            $destinos[$recuerdo->ubicacion_id][] = $id;
         }
         $aplicadas = [];
-        foreach ($destinos as $ubicacion => $ordenes) {
-            asort($ordenes, SORT_NUMERIC);
-            $ids = array_keys($ordenes);
-            $this->ordenarTarjetas($ids, $mesero, [
-                'ubicacion_id' => $ubicacion, 'antes_de' => null, 'fecha' => $fecha,
-            ], $delivery, false);
-            $aplicadas[] = ['ubicacion_id' => $ubicacion, 'ordenes' => $ids];
+        foreach ($destinos as $ubicacion => $ids) {
+            $columna = $existentes[$ubicacion] ?? [];
+            asort($columna, SORT_NUMERIC);
+            $orden = [...array_keys($columna), ...$ids];
+            // Las llegadas nuevas se ordenan entre las automáticas. Las posiciones manuales quedan fijas.
+            $automaticas = array_values(array_filter($orden, fn (int $id) => !$tarjetas->get($id)?->ubicacion_manual
+                || !isset($columna[$id])));
+            usort($automaticas, fn (int $a, int $b) => [$prioridad[$a], $a] <=> [$prioridad[$b], $b]);
+            $siguiente = 0;
+            foreach ($orden as $indice => $id) {
+                if (!isset($columna[$id]) || !$tarjetas->get($id)->ubicacion_manual) {
+                    $orden[$indice] = $automaticas[$siguiente++];
+                }
+            }
+
+            $this->guardarOrdenTarjetas($orden, $ids, $ubicacion, $tarjetas, false);
+            $aplicadas[] = ['ubicacion_id' => $ubicacion, 'ordenes' => array_values(array_intersect($orden, $ids)), 'orden_columna' => $orden];
         }
         return $aplicadas;
     }
@@ -320,7 +340,7 @@ class TableroDeliveryController extends Controller
             : null;
     }
 
-    private function ordenarTarjetas(array $ids, User $mesero, array $datos, TableroDeliveryService $delivery, bool $manual = true): void
+    private function ordenarTarjetas(array $ids, User $mesero, array $datos, TableroDeliveryService $delivery): void
     {
         $ubicacion = $datos['ubicacion_id'] === null ? null : (int) $datos['ubicacion_id'];
         $this->verificarUbicacion($mesero->id, $ubicacion, $datos['fecha']);
@@ -342,6 +362,12 @@ class TableroDeliveryController extends Controller
 
         $indice = $datos['antes_de'] === null ? false : array_search((int) $datos['antes_de'], $lista, true);
         array_splice($lista, $indice === false ? count($lista) : $indice, 0, $ids);
+        $this->guardarOrdenTarjetas($lista, $ids, $ubicacion, $tarjetas, true);
+    }
+
+    private function guardarOrdenTarjetas(array $lista, array $ids, ?int $ubicacion, Collection $tarjetas, bool $manual): void
+    {
+        $movidas = array_fill_keys($ids, true);
         $cambios = [];
         $recuerdos = [];
         $ahora = now();
