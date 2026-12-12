@@ -349,7 +349,7 @@ class ServicioController extends Controller
                     ->when($destino === $defecto, fn ($query) => $query->orWhereNull('destino_entrega')))
                 ->with(['estadosEstacion', 'historialCambios.user'])->orderBy('id')->lockForUpdate()->get();
             $estados = $detalles->mapWithKeys(fn ($detalle) => [$detalle->id => $colaboracion->estado($detalle)]);
-            $pendientes = $detalles->reject(fn ($detalle) => $estados[$detalle->id]['servido']);
+            $pendientes = $detalles->reject(fn ($detalle) => $estados[$detalle->id]['servido'])->values();
             $ids = collect($data['detalle_ids'])->map(fn ($id) => (int) $id)->sort()->values()->all();
             abort_unless($pendientes->modelKeys() === $ids, 409, 'Los productos de esta categoría cambiaron. Revisa la ficha.');
 
