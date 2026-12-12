@@ -68,6 +68,9 @@ class UbicacionesDeliveryService
         $coordenadas = array_map(fn (array $punto) => [
             'latitud' => round((float) $punto['latitud'], 6), 'longitud' => round((float) $punto['longitud'], 6),
         ], $puntos);
+        if ($puntos[0]['es_origen_restaurante'] ?? false) {
+            $coordenadas[0]['es_origen_restaurante'] = true;
+        }
         DB::table('servicio_delivery_ubicacion_recorridos')->upsert(
             [['ubicacion_id' => $ubicacion, 'fecha' => $fecha, 'puntos' => json_encode($coordenadas, JSON_THROW_ON_ERROR)]],
             ['ubicacion_id', 'fecha'], ['puntos']

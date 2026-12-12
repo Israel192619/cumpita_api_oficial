@@ -6,6 +6,7 @@ use App\Models\CobroDeliveryOffline;
 use App\Models\Orden;
 use App\Models\User;
 use App\Services\AnotacionesCobroDelivery;
+use App\Services\ConfiguracionService;
 use App\Services\OrdenDestinoService;
 use App\Services\ServicioColaboracionService;
 use App\Services\TableroDeliveryService;
@@ -19,7 +20,7 @@ class TableroDeliveryController extends Controller
 {
     public function __construct(private UbicacionesDeliveryService $ubicaciones) {}
 
-    public function index(Request $request, TableroDeliveryService $delivery): JsonResponse
+    public function index(Request $request, TableroDeliveryService $delivery, ConfiguracionService $configuracion): JsonResponse
     {
         $mesero = $request->user('api');
         $delivery->verificarMesero($mesero);
@@ -80,6 +81,7 @@ class TableroDeliveryController extends Controller
         return response()->json([
             'ubicaciones' => $ubicaciones->values(), 'pedidos' => $pedidos, 'cobros_pendientes' => $cobros,
             'ultima_vez_activa' => $this->ultimaVezActiva($mesero),
+            'origen_restaurante' => $configuracion->ubicacionRestaurante(),
             'ubicaciones_archivadas' => $catalogo->filter(fn ($item) => $item->archivada)->values(),
         ])
             ->header('Cache-Control', 'no-store');
@@ -100,9 +102,10 @@ class TableroDeliveryController extends Controller
             'restaurar_ubicacion' => ['ubicacion_id' => ['required', 'integer'], 'fecha' => ['required', 'date_format:Y-m-d']],
             'recorrido_ubicacion' => [
                 'ubicacion_id' => ['required', 'integer'], 'fecha' => ['required', 'date_format:Y-m-d'],
-                'puntos' => ['present', 'array', 'list', 'max:200'], 'puntos.*' => ['required', 'array:latitud,longitud'],
+                'puntos' => ['present', 'array', 'list', 'max:200'], 'puntos.*' => ['required', 'array:latitud,longitud,es_origen_restaurante'],
                 'puntos.*.latitud' => ['required', 'numeric', 'between:-85.051128,85.051128'],
                 'puntos.*.longitud' => ['required', 'numeric', 'between:-180,180'],
+                'puntos.*.es_origen_restaurante' => ['sometimes', 'boolean'],
             ],
             'preferencia_ultima_vez' => ['fecha' => ['required', 'date_format:Y-m-d'], 'activa' => ['required', 'boolean']],
             'ultima_vez' => ['fecha' => ['required', 'date_format:Y-m-d'], 'ordenes' => ['required', 'array', 'list', 'min:1'],
