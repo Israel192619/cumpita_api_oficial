@@ -48,6 +48,32 @@ class UbicacionesDeliveryService
         );
     }
 
+    public function recorridosParaFecha(Collection $ubicaciones, string $fecha): Collection
+    {
+        if ($ubicaciones->isEmpty()) return collect();
+
+        $vigentes = DB::table('servicio_delivery_ubicacion_recorridos')->whereIn('ubicacion_id', $ubicaciones->keys())
+            ->where('fecha', '<=', $fecha)->groupBy('ubicacion_id')->selectRaw('ubicacion_id, MAX(fecha) as fecha');
+        return DB::table('servicio_delivery_ubicacion_recorridos as r')->joinSub($vigentes, 'vigente', function ($join) {
+            $join->on('r.ubicacion_id', '=', 'vigente.ubicacion_id')->on('r.fecha', '=', 'vigente.fecha');
+        })->get(['r.ubicacion_id', 'r.fecha', 'r.puntos'])->keyBy('ubicacion_id')->map(fn ($recorrido) => [
+            'fecha' => $recorrido->fecha, 'puntos' => json_decode($recorrido->puntos, true, flags: JSON_THROW_ON_ERROR),
+        ]);
+    }
+
+    public function guardarRecorrido(int $mesero, int $ubicacion, string $fecha, array $puntos): void
+    {
+        abort_unless($this->paraFecha($mesero, $fecha)->has($ubicacion), 404, 'Ya no existe esa ubicación.');
+        abort_if(count($puntos) === 1, 422, 'Marca al menos dos puntos para guardar el recorrido.');
+        $coordenadas = array_map(fn (array $punto) => [
+            'latitud' => round((float) $punto['latitud'], 6), 'longitud' => round((float) $punto['longitud'], 6),
+        ], $puntos);
+        DB::table('servicio_delivery_ubicacion_recorridos')->upsert(
+            [['ubicacion_id' => $ubicacion, 'fecha' => $fecha, 'puntos' => json_encode($coordenadas, JSON_THROW_ON_ERROR)]],
+            ['ubicacion_id', 'fecha'], ['puntos']
+        );
+    }
+
     public function recuerdos(int $mesero, string $fecha, Collection $clientes): Collection
     {
         $clientes = $clientes->filter()->unique()->values();

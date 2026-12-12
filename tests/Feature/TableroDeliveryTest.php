@@ -289,6 +289,45 @@ class TableroDeliveryTest extends TestCase
         $this->getJson($tablero)->assertJsonPath('ultima_vez_activa', true);
     }
 
+    public function test_recorridos_son_opcionales_privados_y_conservan_el_trazado_por_fecha(): void
+    {
+        $mesero = $this->usuario('Mesero', true);
+        $otro = $this->usuario('Mesero', true);
+        $hoy = today()->toDateString();
+        $ayer = today()->subDay()->toDateString();
+        $url = '/api/servicio/delivery/sincronizar';
+        $this->ingresar($mesero);
+        $id = $this->postJson($url, [
+            'id' => (string) Str::uuid(), 'tipo' => 'ubicacion', 'fecha' => $ayer, 'nombre' => 'Centro',
+        ])->assertOk()->json('ubicacion.id');
+        $this->getJson('/api/servicio/delivery?fecha='.$ayer)->assertJsonPath('ubicaciones.0.recorrido', null);
+
+        $puntos = [
+            ['latitud' => -17.3936, 'longitud' => -66.157],
+            ['latitud' => -17.394, 'longitud' => -66.158],
+        ];
+        $op = ['id' => (string) Str::uuid(), 'tipo' => 'recorrido_ubicacion', 'fecha' => $ayer, 'ubicacion_id' => $id];
+        $this->postJson($url, [...$op, 'puntos' => [$puntos[0]]])->assertUnprocessable();
+        $this->postJson($url, [...$op, 'puntos' => [...$puntos, ['latitud' => 90, 'longitud' => 0]]])->assertUnprocessable();
+        $this->postJson($url, [...$op, 'puntos' => array_fill(0, 201, $puntos[0])])->assertUnprocessable();
+        $this->postJson($url, [...$op, 'puntos' => $puntos])->assertOk();
+        $this->postJson($url, [...$op, 'puntos' => $puntos])->assertOk();
+        $this->getJson('/api/servicio/delivery?fecha='.$hoy)->assertJsonPath('ubicaciones.0.recorrido.puntos', $puntos);
+
+        $nuevo = [$puntos[1], ['latitud' => -17.3952, 'longitud' => -66.1589]];
+        $this->ingresar($otro);
+        $this->postJson($url, [...$op, 'id' => (string) Str::uuid(), 'fecha' => $hoy, 'puntos' => $nuevo])->assertNotFound();
+        $this->getJson('/api/servicio/delivery?fecha='.$hoy)->assertJsonCount(0, 'ubicaciones');
+
+        $this->ingresar($mesero);
+        $this->postJson($url, [...$op, 'id' => (string) Str::uuid(), 'fecha' => $hoy, 'puntos' => $nuevo])->assertOk();
+        $this->getJson('/api/servicio/delivery?fecha='.$hoy)->assertJsonPath('ubicaciones.0.recorrido.puntos', $nuevo);
+        $this->getJson('/api/servicio/delivery?fecha='.$ayer)->assertJsonPath('ubicaciones.0.recorrido.puntos', $puntos);
+        $this->postJson($url, [...$op, 'id' => (string) Str::uuid(), 'fecha' => $hoy, 'puntos' => []])->assertOk();
+        $this->getJson('/api/servicio/delivery?fecha='.$hoy)->assertJsonPath('ubicaciones.0.recorrido.puntos', []);
+        $this->getJson('/api/servicio/delivery?fecha='.$ayer)->assertJsonPath('ubicaciones.0.recorrido.puntos', $puntos);
+    }
+
     public function test_mueve_un_grupo_en_orden_sin_separarlo_ni_aplicar_parcialmente(): void
     {
         $mesero = $this->usuario('Mesero', true);

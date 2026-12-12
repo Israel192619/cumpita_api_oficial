@@ -24,6 +24,10 @@ class TableroDeliveryController extends Controller
         $delivery->verificarMesero($mesero);
         $fecha = $request->validate(['fecha' => ['required', 'date_format:Y-m-d']])['fecha'];
         $catalogo = $this->ubicaciones->paraFecha($mesero->id, $fecha);
+        $recorridos = $this->ubicaciones->recorridosParaFecha($catalogo, $fecha);
+        foreach ($catalogo as $ubicacion) {
+            $ubicacion->recorrido = $recorridos->get($ubicacion->id);
+        }
         $ubicaciones = $catalogo->filter(fn ($item) => !$item->archivada);
         $ordenes = $delivery->pedidos($mesero, $fecha)
             ->with(['cliente:id,nombre,direccion', 'detalles:id,orden_id,destino_entrega,producto_id,cantidad',
@@ -84,13 +88,19 @@ class TableroDeliveryController extends Controller
         $delivery->verificarMesero($mesero);
         $cabecera = $request->validate([
             'id' => ['required', 'uuid'],
-            'tipo' => ['required', 'in:ubicacion,renombrar,eliminar_ubicacion,restaurar_ubicacion,preferencia_ultima_vez,ultima_vez,mover,ordenar,ordenar_grupo,platos,comentario'],
+            'tipo' => ['required', 'in:ubicacion,renombrar,eliminar_ubicacion,restaurar_ubicacion,recorrido_ubicacion,preferencia_ultima_vez,ultima_vez,mover,ordenar,ordenar_grupo,platos,comentario'],
         ]);
         $datos = $request->validate(match ($cabecera['tipo']) {
             'ubicacion' => ['nombre' => ['required', 'string', 'max:60'], 'fecha' => ['sometimes', 'date_format:Y-m-d']],
             'renombrar' => ['ubicacion_id' => ['required', 'integer'], 'nombre' => ['required', 'string', 'max:60'],
                 'fecha' => ['sometimes', 'date_format:Y-m-d']],
             'restaurar_ubicacion' => ['ubicacion_id' => ['required', 'integer'], 'fecha' => ['required', 'date_format:Y-m-d']],
+            'recorrido_ubicacion' => [
+                'ubicacion_id' => ['required', 'integer'], 'fecha' => ['required', 'date_format:Y-m-d'],
+                'puntos' => ['present', 'array', 'list', 'max:200'], 'puntos.*' => ['required', 'array:latitud,longitud'],
+                'puntos.*.latitud' => ['required', 'numeric', 'between:-85.051128,85.051128'],
+                'puntos.*.longitud' => ['required', 'numeric', 'between:-180,180'],
+            ],
             'preferencia_ultima_vez' => ['fecha' => ['required', 'date_format:Y-m-d'], 'activa' => ['required', 'boolean']],
             'ultima_vez' => ['fecha' => ['required', 'date_format:Y-m-d'], 'ordenes' => ['required', 'array', 'list', 'min:1'],
                 'ordenes.*' => ['required', 'integer', 'distinct']],
@@ -132,6 +142,9 @@ class TableroDeliveryController extends Controller
                 $resultado = ['ubicacion' => $this->ubicaciones->crear($actual->id, $fecha, $datos['nombre'])];
             } elseif (in_array($cabecera['tipo'], ['renombrar', 'eliminar_ubicacion', 'restaurar_ubicacion'], true)) {
                 $this->cambiarUbicacion($actual, $fecha, $cabecera['tipo'], $datos, $delivery);
+                $resultado = ['guardado' => true];
+            } elseif ($cabecera['tipo'] === 'recorrido_ubicacion') {
+                $this->ubicaciones->guardarRecorrido($actual->id, $datos['ubicacion_id'], $fecha, $datos['puntos']);
                 $resultado = ['guardado' => true];
             } elseif ($cabecera['tipo'] === 'preferencia_ultima_vez') {
                 $activa = (bool) $datos['activa'];
