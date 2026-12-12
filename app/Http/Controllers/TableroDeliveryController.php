@@ -72,6 +72,7 @@ class TableroDeliveryController extends Controller
 
         return response()->json([
             'ubicaciones' => $ubicaciones->values(), 'pedidos' => $pedidos, 'cobros_pendientes' => $cobros,
+            'ultima_vez_activa' => $this->ultimaVezActiva($mesero),
             'ubicaciones_archivadas' => $catalogo->filter(fn ($item) => $item->archivada)->values(),
         ])
             ->header('Cache-Control', 'no-store');
@@ -83,13 +84,14 @@ class TableroDeliveryController extends Controller
         $delivery->verificarMesero($mesero);
         $cabecera = $request->validate([
             'id' => ['required', 'uuid'],
-            'tipo' => ['required', 'in:ubicacion,renombrar,eliminar_ubicacion,restaurar_ubicacion,ultima_vez,mover,ordenar,ordenar_grupo,platos,comentario'],
+            'tipo' => ['required', 'in:ubicacion,renombrar,eliminar_ubicacion,restaurar_ubicacion,preferencia_ultima_vez,ultima_vez,mover,ordenar,ordenar_grupo,platos,comentario'],
         ]);
         $datos = $request->validate(match ($cabecera['tipo']) {
             'ubicacion' => ['nombre' => ['required', 'string', 'max:60'], 'fecha' => ['sometimes', 'date_format:Y-m-d']],
             'renombrar' => ['ubicacion_id' => ['required', 'integer'], 'nombre' => ['required', 'string', 'max:60'],
                 'fecha' => ['sometimes', 'date_format:Y-m-d']],
             'restaurar_ubicacion' => ['ubicacion_id' => ['required', 'integer'], 'fecha' => ['required', 'date_format:Y-m-d']],
+            'preferencia_ultima_vez' => ['fecha' => ['required', 'date_format:Y-m-d'], 'activa' => ['required', 'boolean']],
             'ultima_vez' => ['fecha' => ['required', 'date_format:Y-m-d'], 'ordenes' => ['required', 'array', 'list', 'min:1'],
                 'ordenes.*' => ['required', 'integer', 'distinct']],
             'eliminar_ubicacion' => [
@@ -131,8 +133,14 @@ class TableroDeliveryController extends Controller
             } elseif (in_array($cabecera['tipo'], ['renombrar', 'eliminar_ubicacion', 'restaurar_ubicacion'], true)) {
                 $this->cambiarUbicacion($actual, $fecha, $cabecera['tipo'], $datos, $delivery);
                 $resultado = ['guardado' => true];
+            } elseif ($cabecera['tipo'] === 'preferencia_ultima_vez') {
+                $activa = (bool) $datos['activa'];
+                DB::table('servicio_delivery_preferencias')->upsert(
+                    [['mesero_id' => $actual->id, 'ultima_vez_activa' => $activa]], ['mesero_id'], ['ultima_vez_activa']
+                );
+                $resultado = ['ordenes_reiniciadas' => $activa ? [] : $this->reiniciarUbicacionesAutomaticas($actual, $fecha, $delivery)];
             } elseif ($cabecera['tipo'] === 'ultima_vez') {
-                $resultado = ['ubicaciones_aplicadas' => $this->ultimaVez($actual, $datos, $delivery)];
+                $resultado = ['ubicaciones_aplicadas' => $this->ultimaVezActiva($actual) ? $this->ultimaVez($actual, $datos, $delivery) : []];
             } elseif (in_array($cabecera['tipo'], ['ordenar', 'ordenar_grupo'], true)) {
                 $ids = array_map('intval', $datos['ordenes'] ?? [$datos['orden_id']]);
                 $ordenes = Orden::query()->whereKey($ids)->with(['detalles', 'asignacionesServicio'])
@@ -226,6 +234,27 @@ class TableroDeliveryController extends Controller
                 && mb_strtolower($item->nombre) === mb_strtolower($nombre)), 422, 'Ya existe una ubicación con ese nombre.');
         }
         $this->ubicaciones->guardarVersion($ubicacion->id, $fecha, $nombre, $tipo === 'eliminar_ubicacion');
+    }
+
+    private function ultimaVezActiva(User $mesero): bool
+    {
+        return (bool) (DB::table('servicio_delivery_preferencias')->where('mesero_id', $mesero->id)
+            ->value('ultima_vez_activa') ?? true);
+    }
+
+    private function reiniciarUbicacionesAutomaticas(User $mesero, string $fecha, TableroDeliveryService $delivery): array
+    {
+        $pedidos = $delivery->pedidos($mesero, $fecha)->with(['detalles', 'asignacionesServicio'])
+            ->orderBy('id')->lockForUpdate()->get()->filter(fn (Orden $pedido) => $delivery->esResponsable($pedido, $mesero));
+        $ubicaciones = DB::table('servicio_delivery_ubicaciones')->where('mesero_id', $mesero->id)->select('id');
+        $tarjetas = DB::table('servicio_delivery_tarjetas')->whereIn('orden_id', $pedidos->modelKeys())
+            ->where('ubicacion_manual', false)->whereIn('ubicacion_id', $ubicaciones);
+        $ids = $tarjetas->lockForUpdate()->pluck('orden_id')->map(fn ($id) => (int) $id)->all();
+        if ($ids !== []) {
+            $tarjetas->whereIn('orden_id', $ids)->update(['ubicacion_id' => null, 'posicion' => null, 'updated_at' => now()]);
+        }
+
+        return $ids;
     }
 
     private function ultimaVez(User $mesero, array $datos, TableroDeliveryService $delivery): array

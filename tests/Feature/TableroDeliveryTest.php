@@ -243,6 +243,52 @@ class TableroDeliveryTest extends TestCase
             ->assertJsonPath('pedidos.3.ubicacion_id', null)->assertJsonPath('pedidos.3.ultima_ubicacion', null);
     }
 
+    public function test_desactivar_ultima_vez_solo_reinicia_las_fichas_automaticas_del_dia(): void
+    {
+        $mesero = $this->usuario('Mesero', true);
+        $otro = $this->usuario('Mesero', true);
+        $hoy = today()->toDateString();
+        $ayer = today()->subDay()->toDateString();
+        $fechaAnterior = today()->subDays(2)->toDateString();
+        $this->ingresar($mesero);
+        $url = '/api/servicio/delivery/sincronizar';
+        $tablero = '/api/servicio/delivery?fecha='.$hoy;
+        $nueva = ['tipo' => 'ubicacion', 'fecha' => $fechaAnterior];
+        $centro = $this->postJson($url, [...$nueva, 'id' => (string) Str::uuid(), 'nombre' => 'Centro'])->assertOk()->json('ubicacion.id');
+        $norte = $this->postJson($url, [...$nueva, 'id' => (string) Str::uuid(), 'nombre' => 'Norte'])->assertOk()->json('ubicacion.id');
+
+        $original = $this->pedido($mesero, ['fecha_orden' => $fechaAnterior]);
+        $this->patchJson("/api/servicio/delivery/tarjetas/$original", ['ubicacion_id' => $centro])->assertNoContent();
+        $cliente = DB::table('ordenes')->where('id', $original)->value('cliente_id');
+        $historia = $this->pedido($mesero, ['cliente_id' => $cliente, 'fecha_orden' => $ayer]);
+        $actual = $this->pedido($mesero, ['cliente_id' => $cliente]);
+        $manual = $this->pedido($mesero, ['cliente_id' => $cliente]);
+        $this->getJson($tablero)->assertOk()->assertJsonPath('ultima_vez_activa', true);
+        $automatico = ['tipo' => 'ultima_vez', 'ordenes' => [$actual, $manual], 'fecha' => $hoy];
+        $this->postJson($url, [...$automatico, 'ordenes' => [$historia], 'fecha' => $ayer, 'id' => (string) Str::uuid()])
+            ->assertJsonPath('ubicaciones_aplicadas.0.ordenes', [$historia]);
+        $this->postJson($url, [...$automatico, 'id' => (string) Str::uuid()])->assertOk();
+        $this->patchJson("/api/servicio/delivery/tarjetas/$manual", ['ubicacion_id' => $norte])->assertNoContent();
+
+        $apagar = ['tipo' => 'preferencia_ultima_vez', 'fecha' => $hoy, 'activa' => false, 'id' => (string) Str::uuid()];
+        $this->postJson($url, $apagar)->assertJsonPath('ordenes_reiniciadas', [$actual]);
+        $this->postJson($url, [...$automatico, 'id' => (string) Str::uuid()])->assertJsonPath('ubicaciones_aplicadas', []);
+        $this->getJson($tablero)->assertJsonPath('ultima_vez_activa', false);
+        $this->assertDatabaseHas('servicio_delivery_tarjetas', ['orden_id' => $historia, 'ubicacion_id' => $centro]);
+
+        $this->patchJson("/api/servicio/delivery/tarjetas/$actual", ['ubicacion_id' => $norte])->assertNoContent();
+        $this->postJson($url, [...$apagar, 'activa' => true, 'id' => (string) Str::uuid()])->assertOk();
+        $this->postJson($url, $apagar)->assertJsonPath('ordenes_reiniciadas', [$actual]);
+        $this->getJson($tablero)->assertJsonPath('ultima_vez_activa', true);
+        $this->postJson($url, [...$automatico, 'id' => (string) Str::uuid()])->assertJsonPath('ubicaciones_aplicadas', []);
+        $this->assertDatabaseHas('servicio_delivery_tarjetas', [
+            'orden_id' => $actual, 'ubicacion_id' => $norte, 'ubicacion_manual' => true, 'ubicacion_recordada_id' => $norte,
+        ]);
+        $this->assertDatabaseHas('servicio_delivery_tarjetas', ['orden_id' => $manual, 'ubicacion_id' => $norte]);
+        $this->ingresar($otro);
+        $this->getJson($tablero)->assertJsonPath('ultima_vez_activa', true);
+    }
+
     public function test_mueve_un_grupo_en_orden_sin_separarlo_ni_aplicar_parcialmente(): void
     {
         $mesero = $this->usuario('Mesero', true);
