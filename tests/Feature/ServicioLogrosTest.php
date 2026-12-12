@@ -485,6 +485,34 @@ class ServicioLogrosTest extends TestCase
   $this->assertSame(['pendiente', 'pendiente'], $segundo->estadosEstacion()->orderBy('estacion_id')->pluck('estado')->all());
  }
 
+ public function test_entrega_por_categoria_marca_los_pescados_que_quedan_despues_de_un_check_individual(): void
+ {
+  $parrilla = EstacionTrabajo::create(['codigo' => 'PARRILLA', 'nombre' => 'Parrilla', 'activa' => true]);
+  $categoria = Categoria::create(['nombre' => 'Pescados']);
+  $pescado = Producto::create(['nombre' => 'Pescado', 'categoria_id' => $categoria->id, 'estacion_id' => $parrilla->id, 'precio' => 50]);
+  $orden = $this->order(['estado' => 'preparando']);
+  $detalles = collect(range(1, 3))->map(fn (int $cantidad) => $orden->detalles()->create([
+   'producto_id' => $pescado->id, 'estacion_id' => $parrilla->id, 'cantidad' => $cantidad,
+   'precio_unitario' => 50, 'estado_cocina' => 'pendiente', 'destino_entrega' => 'mesa',
+  ]));
+  [$primero, $segundo, $tercero] = $detalles;
+  $this->withToken(JWTAuth::fromUser($this->a))
+   ->patchJson('/api/servicio/detalles/'.$primero->id.'/confirmar')->assertOk();
+
+  $ruta = '/api/servicio/fichas/'.$orden->id.'/entregar-categoria';
+  $datos = ['destino_entrega' => 'mesa', 'categoria_id' => $categoria->id, 'version' => (int) $orden->fresh()->version];
+  $this->postJson($ruta, [...$datos, 'detalle_ids' => [$primero->id, $segundo->id]])->assertConflict();
+  $this->assertSame('pendiente', $segundo->fresh()->estado_cocina);
+
+  $this->postJson($ruta, [...$datos, 'detalle_ids' => [$tercero->id, $segundo->id]])
+   ->assertOk()->assertJsonPath('detalle_ids', [$segundo->id, $tercero->id]);
+  foreach ($detalles as $detalle) {
+   $this->assertSame('servido', $detalle->fresh()->estado_cocina);
+   $this->assertSame(1, $detalle->historialCambios()->where('datos_nuevo->accion', 'entregar')->count());
+  }
+  $this->assertSame('preparando', $orden->fresh()->estado);
+ }
+
  public function test_aviso_de_edicion_conserva_el_antes_y_despues_del_destino_correcto(): void
  {
   $orden = $this->order(['estado' => 'preparando']);
