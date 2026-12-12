@@ -155,48 +155,92 @@ class TableroDeliveryTest extends TestCase
         $this->postJson($url, [...$renombrar, 'nombre' => 'Norte'])->assertUnprocessable();
         $this->postJson($url, $renombrar)->assertOk();
         $this->postJson($url, $renombrar)->assertOk();
-        $this->assertDatabaseHas('servicio_delivery_ubicaciones', ['id' => $centro, 'nombre' => 'Centro histórico']);
+        $this->getJson('/api/servicio/delivery?fecha='.today()->toDateString())->assertJsonPath('ubicaciones.0.nombre', 'Centro histórico');
         $this->assertDatabaseHas('servicio_delivery_tarjetas', ['orden_id' => $pedido, 'ubicacion_id' => $centro]);
 
         $this->ingresar($otro);
         $this->postJson($url, $renombrar)->assertNotFound();
     }
 
-    public function test_eliminacion_directa_y_confirmada_conserva_las_fichas_de_todas_las_fechas(): void
+    public function test_archivar_conserva_el_nombre_y_las_fichas_de_otras_fechas(): void
     {
         $mesero = $this->usuario('Mesero', true);
         $otro = $this->usuario('Mesero', true);
+        $fecha = today()->toDateString();
+        $fechaAyer = today()->subDay()->toDateString();
         $pedido = $this->pedido($mesero);
-        $ayer = $this->pedido($mesero, ['fecha_orden' => today()->subDay()->toDateString()]);
+        $ayer = $this->pedido($mesero, ['fecha_orden' => $fechaAyer]);
         $this->ingresar($mesero);
         $url = '/api/servicio/delivery/sincronizar';
-        $nueva = ['id' => (string) Str::uuid(), 'tipo' => 'ubicacion', 'nombre' => 'Centro'];
+        $nueva = ['id' => (string) Str::uuid(), 'tipo' => 'ubicacion', 'nombre' => 'Centro', 'fecha' => $fechaAyer];
         $centro = $this->postJson($url, $nueva)->assertOk()->json('ubicacion.id');
-        $vacia = $this->postJson($url, [...$nueva, 'id' => (string) Str::uuid(), 'nombre' => 'Norte'])
-            ->assertOk()->json('ubicacion.id');
-        $eliminar = ['id' => (string) Str::uuid(), 'tipo' => 'eliminar_ubicacion', 'ubicacion_id' => $vacia, 'confirmado' => false];
-        $this->postJson($url, $eliminar)->assertOk();
-        $this->assertDatabaseMissing('servicio_delivery_ubicaciones', ['id' => $vacia]);
+        $vacia = $this->postJson($url, [...$nueva, 'id' => (string) Str::uuid(), 'nombre' => 'Norte'])->assertOk()->json('ubicacion.id');
+        $archivar = ['id' => (string) Str::uuid(), 'tipo' => 'eliminar_ubicacion', 'ubicacion_id' => $vacia,
+            'confirmado' => false, 'fecha' => $fecha];
+        $this->postJson($url, $archivar)->assertOk();
 
         $this->patchJson("/api/servicio/delivery/tarjetas/$ayer", ['ubicacion_id' => $centro])->assertNoContent();
-        $this->getJson('/api/servicio/delivery?fecha='.today()->toDateString())->assertOk()
-            ->assertJsonPath('ubicaciones.0.tarjetas_fuera_fecha', 1);
-        $borrarCentro = [...$eliminar, 'id' => (string) Str::uuid(), 'ubicacion_id' => $centro];
-        $this->postJson($url, $borrarCentro)->assertConflict()->assertJsonPath('requiere_confirmacion', true);
-        $this->assertDatabaseHas('servicio_delivery_tarjetas', ['orden_id' => $ayer, 'ubicacion_id' => $centro]);
-
+        $this->postJson($url, ['id' => (string) Str::uuid(), 'tipo' => 'renombrar', 'ubicacion_id' => $centro,
+            'nombre' => 'Centro nuevo', 'fecha' => $fecha])->assertOk();
+        $this->getJson('/api/servicio/delivery?fecha='.$fechaAyer)->assertOk()
+            ->assertJsonPath('ubicaciones.0.nombre', 'Centro')->assertJsonPath('pedidos.0.ubicacion_id', $centro);
+        $this->getJson('/api/servicio/delivery?fecha='.$fecha)->assertOk()->assertJsonPath('ubicaciones.0.nombre', 'Centro nuevo');
         $this->patchJson("/api/servicio/delivery/tarjetas/$pedido", ['ubicacion_id' => $centro, 'platos_devueltos' => true])
             ->assertNoContent();
+
+        $borrarCentro = [...$archivar, 'id' => (string) Str::uuid(), 'ubicacion_id' => $centro];
+        $this->postJson($url, $borrarCentro)->assertConflict()->assertJsonPath('requiere_confirmacion', true);
         $this->ingresar($otro);
         $this->postJson($url, [...$borrarCentro, 'confirmado' => true])->assertNotFound();
         $this->ingresar($mesero);
-        $confirmado = [...$borrarCentro, 'id' => (string) Str::uuid(), 'confirmado' => true];
+        $confirmado = [...$borrarCentro, 'confirmado' => true];
         $this->postJson($url, $confirmado)->assertOk();
         $this->postJson($url, $confirmado)->assertOk();
-        $this->assertDatabaseMissing('servicio_delivery_ubicaciones', ['id' => $centro]);
+        $this->getJson('/api/servicio/delivery?fecha='.$fechaAyer)->assertJsonPath('pedidos.0.ubicacion_id', $centro);
+        $this->getJson('/api/servicio/delivery?fecha='.$fecha)->assertJsonCount(0, 'ubicaciones')
+            ->assertJsonPath('pedidos.0.ultima_ubicacion.nombre', 'Centro nuevo')
+            ->assertJsonPath('pedidos.0.ultima_ubicacion.archivada', true);
         $this->assertDatabaseHas('servicio_delivery_tarjetas', ['orden_id' => $pedido,
             'ubicacion_id' => null, 'posicion' => null, 'platos_devueltos' => true]);
-        $this->assertDatabaseHas('servicio_delivery_tarjetas', ['orden_id' => $ayer, 'ubicacion_id' => null]);
+
+        $this->postJson($url, ['id' => (string) Str::uuid(), 'tipo' => 'restaurar_ubicacion',
+            'ubicacion_id' => $centro, 'fecha' => $fecha])->assertOk();
+        $this->postJson($url, ['id' => (string) Str::uuid(), 'tipo' => 'ultima_vez',
+            'ordenes' => [$pedido], 'fecha' => $fecha])->assertJsonPath('ubicaciones_aplicadas.0.ordenes', [$pedido]);
+    }
+
+    public function test_ultima_vez_recuerda_clientes_antiguos_sin_reordenar_fichas_ya_acomodadas(): void
+    {
+        $mesero = $this->usuario('Mesero', true);
+        $hoy = today()->toDateString();
+        $antes = today()->subMonths(2)->toDateString();
+        $this->ingresar($mesero);
+        $url = '/api/servicio/delivery/sincronizar';
+        $centro = $this->postJson($url, ['id' => (string) Str::uuid(), 'tipo' => 'ubicacion',
+            'nombre' => 'Centro', 'fecha' => $antes])->assertOk()->json('ubicacion.id');
+        $a = $this->pedido($mesero, ['fecha_orden' => $antes]);
+        $b = $this->pedido($mesero, ['fecha_orden' => $antes]);
+        $this->postJson($url, ['id' => (string) Str::uuid(), 'tipo' => 'ordenar_grupo', 'ordenes' => [$b, $a],
+            'ubicacion_id' => $centro, 'antes_de' => null, 'fecha' => $antes])->assertOk();
+
+        $clienteA = DB::table('ordenes')->where('id', $a)->value('cliente_id');
+        $clienteB = DB::table('ordenes')->where('id', $b)->value('cliente_id');
+        $nuevoA = $this->pedido($mesero, ['cliente_id' => $clienteA]);
+        $nuevoB = $this->pedido($mesero, ['cliente_id' => $clienteB]);
+        $manual = $this->pedido($mesero, ['cliente_id' => $clienteA]);
+        $nuevo = $this->pedido($mesero);
+        $this->patchJson("/api/servicio/delivery/tarjetas/$manual", ['ubicacion_id' => $centro])->assertNoContent();
+        $op = ['id' => (string) Str::uuid(), 'tipo' => 'ultima_vez', 'fecha' => $hoy,
+            'ordenes' => [$nuevoA, $nuevoB, $manual, $nuevo]];
+        foreach (range(1, 2) as $intento) {
+            $this->postJson($url, $op)->assertOk()->assertJsonPath('ubicaciones_aplicadas', [
+                ['ubicacion_id' => $centro, 'ordenes' => [$nuevoB, $nuevoA]],
+            ]);
+        }
+        $this->getJson('/api/servicio/delivery?fecha='.$hoy)->assertOk()
+            ->assertJsonPath('pedidos.0.id', $manual)->assertJsonPath('pedidos.1.id', $nuevoB)
+            ->assertJsonPath('pedidos.2.id', $nuevoA)->assertJsonPath('pedidos.3.id', $nuevo)
+            ->assertJsonPath('pedidos.3.ubicacion_id', null)->assertJsonPath('pedidos.3.ultima_ubicacion', null);
     }
 
     public function test_mueve_un_grupo_en_orden_sin_separarlo_ni_aplicar_parcialmente(): void
