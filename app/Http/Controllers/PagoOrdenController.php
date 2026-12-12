@@ -10,6 +10,7 @@ use App\Models\PagoOrdenCorreccion;
 use App\Models\Caja;
 use App\Models\CobroDeliveryOffline;
 use App\Models\User;
+use App\Services\AnotacionesCobroDelivery;
 use App\Services\TableroDeliveryService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -48,10 +49,11 @@ class PagoOrdenController extends Controller
             'saldo_esperado' => ['required', 'numeric', 'decimal:0,2', 'min:0.01'],
             'monto_recibido' => ['required', 'numeric', 'decimal:0,2', 'min:0.01', 'max:99999999.99'],
             'tipo_pago' => ['prohibited'],
+            'revision_anotacion' => ['sometimes', 'uuid'],
         ]);
         $request->merge(['id_orden' => $orden, 'tipo_pago' => 'pago']);
 
-        return $this->registrarPago($request, $delivery);
+        return $this->registrarPago($request, $delivery, $request->input('revision_anotacion'));
     }
 
     public function guardarCobroDeliveryOffline(Request $request, TableroDeliveryService $delivery)
@@ -148,7 +150,7 @@ class PagoOrdenController extends Controller
         ])->header('Cache-Control', 'no-store');
     }
 
-    private function registrarPago(Request $request, ?TableroDeliveryService $delivery = null)
+    private function registrarPago(Request $request, ?TableroDeliveryService $delivery = null, ?string $revisionAnotacion = null)
     {
         $request->validate([
             'id_orden'       => 'required|exists:ordenes,id',
@@ -159,7 +161,7 @@ class PagoOrdenController extends Controller
             'cambio_devuelto' => 'nullable|numeric',
         ]);
 
-        return DB::transaction(function () use ($request, $delivery) {
+        return DB::transaction(function () use ($request, $delivery, $revisionAnotacion) {
 
             $orden = Orden::lockForUpdate()->findOrFail($request->id_orden);
             $delivery?->verificarPedido($orden, $request->user('api'));
@@ -266,6 +268,10 @@ class PagoOrdenController extends Controller
                 }
             }
 
+            if ($revisionAnotacion !== null) {
+                app(AnotacionesCobroDelivery::class)->conciliar($orden->id, (int) auth('api')->id(),
+                    $revisionAnotacion, $montoAbonado);
+            }
             $pago = PagoOrden::create([
                 'id_orden'        => $orden->id,
                 'caja_id'          => $cajaId,
@@ -326,6 +332,7 @@ class PagoOrdenController extends Controller
         $delivery->verificarMesero($request->user('api'));
         $request->validate([
             'saldo_esperado' => ['required', 'numeric', 'decimal:0,2', 'min:0.01'],
+            'revision_anotacion' => ['sometimes', 'uuid'],
             'pagos.*.monto_aplicado' => ['numeric', 'decimal:0,2', 'max:99999999.99'],
             'pagos.*.monto_recibido' => ['nullable', 'numeric', 'decimal:0,2', 'max:99999999.99'],
         ]);
@@ -385,6 +392,10 @@ class PagoOrdenController extends Controller
                 $cajaId = $caja->id;
             }
 
+            if ($delivery && $request->filled('revision_anotacion')) {
+                app(AnotacionesCobroDelivery::class)->conciliar($orden->id, (int) auth('api')->id(),
+                    $request->input('revision_anotacion'), $totalAplicado);
+            }
             $pagos = $partes->map(fn (array $parte) => PagoOrden::create([
                 'id_orden' => $orden->id,
                 'caja_id' => $parte['metodo_pago'] === 'efectivo' ? $cajaId : null,
