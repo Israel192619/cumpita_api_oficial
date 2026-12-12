@@ -279,6 +279,73 @@ class TableroDeliveryTest extends TestCase
         $this->assertDatabaseCount('pagos_ordenes', 2);
     }
 
+    public function test_efectivo_offline_concilia_una_vez_con_la_caja_abierta_y_conserva_el_cambio(): void
+    {
+        $mesero = $this->usuario('Mesero', true);
+        $cajero = $this->usuario('Cajero');
+        $pedido = $this->pedido($mesero);
+        $caja = Caja::create(['user_id' => $cajero->id, 'estado' => 'abierta', 'fecha_apertura' => now(), 'monto_apertura' => 50]);
+        DB::table('servicio_delivery_configuracion')->insert(['id' => 1, 'caja_responsable_id' => $cajero->id]);
+        $this->ingresar($mesero);
+        $url = '/api/servicio/delivery/cobros-sin-conexion';
+        $cobro = ['id' => (string) Str::uuid(), 'orden_id' => $pedido, 'metodo_pago' => 'efectivo',
+            'saldo_esperado' => 50, 'monto_recibido' => 60];
+
+        $this->postJson($url, $cobro)->assertOk()->assertJsonPath('cobro.estado', 'registrado')
+            ->assertJsonPath('cobro.cambio_devuelto', 10)->assertJsonPath('saldo_pendiente', 0);
+        $this->postJson($url, $cobro)->assertOk()->assertJsonPath('cobro.estado', 'registrado');
+        $this->postJson($url, [...$cobro, 'monto_recibido' => 70])->assertConflict();
+        $this->assertDatabaseCount('pagos_ordenes', 1);
+        $this->assertDatabaseHas('pagos_ordenes', ['id_orden' => $pedido, 'user_id' => $mesero->id,
+            'caja_id' => $caja->id, 'monto_pagado' => 50, 'cambio_devuelto' => 10]);
+    }
+
+    public function test_qr_offline_se_aplica_al_sincronizar_y_su_reintento_no_duplica_el_pago(): void
+    {
+        $mesero = $this->usuario('Mesero', true);
+        $otro = $this->usuario('Mesero', true);
+        $pedido = $this->pedido($mesero);
+        $url = '/api/servicio/delivery/cobros-sin-conexion';
+        $cobro = ['id' => (string) Str::uuid(), 'orden_id' => $pedido, 'metodo_pago' => 'qr',
+            'saldo_esperado' => 50, 'monto_recibido' => 20, 'referencia' => 'operación de prueba'];
+
+        $this->ingresar($otro);
+        $this->postJson($url, $cobro)->assertForbidden();
+        $this->ingresar($mesero);
+        $this->postJson($url, $cobro)->assertOk()->assertJsonPath('cobro.estado', 'registrado')
+            ->assertJsonPath('saldo_pendiente', 30);
+        $this->postJson($url, $cobro)->assertOk()->assertJsonPath('cobro.estado', 'registrado')
+            ->assertJsonPath('saldo_pendiente', 30);
+        $this->getJson('/api/servicio/delivery?fecha='.today()->toDateString())
+            ->assertOk()->assertJsonCount(0, 'cobros_pendientes')->assertJsonPath('pedidos.0.pago', 'parcial');
+        $this->assertDatabaseCount('pagos_ordenes', 1);
+        $this->assertDatabaseHas('pagos_ordenes', ['id_orden' => $pedido, 'user_id' => $mesero->id,
+            'caja_id' => null, 'metodo_pago' => 'qr', 'monto_pagado' => 20]);
+    }
+
+    public function test_cobros_offline_con_saldo_distinto_o_sin_caja_se_guardan_para_revision(): void
+    {
+        $mesero = $this->usuario('Mesero', true);
+        $pedido = $this->pedido($mesero);
+        $this->ingresar($mesero);
+        $url = '/api/servicio/delivery/cobros-sin-conexion';
+        $efectivo = ['id' => (string) Str::uuid(), 'orden_id' => $pedido, 'metodo_pago' => 'efectivo',
+            'saldo_esperado' => 50, 'monto_recibido' => 80];
+        $this->postJson($url, $efectivo)->assertOk()->assertJsonPath('cobro.estado', 'por_revisar')
+            ->assertJsonPath('cobro.monto_recibido', 80)->assertJsonPath('cobro.cambio_devuelto', 30);
+        $this->assertDatabaseCount('pagos_ordenes', 0);
+
+        $qr = [...$efectivo, 'id' => (string) Str::uuid(), 'metodo_pago' => 'qr', 'monto_recibido' => 50];
+        $this->postJson("/api/servicio/delivery/tarjetas/$pedido/cobro", [
+            'saldo_esperado' => 50, 'metodo_pago' => 'qr', 'monto_recibido' => 50,
+        ])->assertCreated();
+        $this->postJson($url, $qr)->assertOk()
+            ->assertJsonPath('cobro.estado', 'por_revisar')->assertJsonPath('cobro.monto_recibido', 50);
+        $this->getJson('/api/servicio/delivery?fecha='.today()->subDay()->toDateString())
+            ->assertOk()->assertJsonCount(2, 'cobros_pendientes');
+        $this->assertDatabaseCount('pagos_ordenes', 1);
+    }
+
     private function usuario(string $rol, bool $seleccionado = false): User
     {
         return User::factory()->create([

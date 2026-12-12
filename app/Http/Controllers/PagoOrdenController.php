@@ -8,9 +8,12 @@ use App\Models\Orden;
 use App\Models\PagoOrden;
 use App\Models\PagoOrdenCorreccion;
 use App\Models\Caja;
+use App\Models\CobroDeliveryOffline;
+use App\Models\User;
 use App\Services\TableroDeliveryService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 class PagoOrdenController extends Controller
 {
@@ -49,6 +52,100 @@ class PagoOrdenController extends Controller
         $request->merge(['id_orden' => $orden, 'tipo_pago' => 'pago']);
 
         return $this->registrarPago($request, $delivery);
+    }
+
+    public function guardarCobroDeliveryOffline(Request $request, TableroDeliveryService $delivery)
+    {
+        $mesero = $request->user('api');
+        $delivery->verificarMesero($mesero);
+        $datos = $request->validate([
+            'id' => ['required', 'uuid'],
+            'orden_id' => ['required', 'integer', 'min:1'],
+            'metodo_pago' => ['required', 'in:efectivo,qr'],
+            'saldo_esperado' => ['required', 'numeric', 'decimal:0,2', 'min:0.01', 'max:99999999.99'],
+            'monto_recibido' => ['required', 'numeric', 'decimal:0,2', 'min:0.01', 'max:99999999.99'],
+            'referencia' => ['nullable', 'string', 'max:80'],
+        ]);
+        $datos['orden_id'] = (int) $datos['orden_id'];
+        $datos['saldo_esperado'] = round((float) $datos['saldo_esperado'], 2);
+        $datos['monto_recibido'] = round((float) $datos['monto_recibido'], 2);
+        $datos['referencia'] = $datos['metodo_pago'] === 'qr' ? ($datos['referencia'] ?? null) : null;
+        abort_if($datos['metodo_pago'] === 'qr' && $datos['monto_recibido'] > $datos['saldo_esperado'], 422,
+            'El monto del QR supera el saldo que se guardó en el celular.');
+        $huella = hash('sha256', json_encode($datos, JSON_THROW_ON_ERROR));
+
+        return DB::transaction(function () use ($request, $delivery, $mesero, $datos, $huella) {
+            $actual = User::query()->lockForUpdate()->findOrFail($mesero->id);
+            $delivery->verificarMesero($actual);
+            $anterior = CobroDeliveryOffline::query()->whereKey($datos['id'])->lockForUpdate()->first();
+            if ($anterior) {
+                abort_unless((int) $anterior->mesero_id === (int) $actual->id && hash_equals($anterior->huella, $huella),
+                    409, 'Ese identificador ya pertenece a otro registro de cobro.');
+                return $this->reciboCobroOffline($anterior);
+            }
+
+            $orden = Orden::query()->lockForUpdate()->findOrFail($datos['orden_id']);
+            $delivery->verificarPedido($orden, $actual);
+            $cobro = CobroDeliveryOffline::create([
+                ...$datos,
+                'mesero_id' => $actual->id,
+                'numero_orden' => $orden->numero_orden,
+                'cambio_devuelto' => $datos['metodo_pago'] === 'efectivo'
+                    ? max(0, round($datos['monto_recibido'] - $datos['saldo_esperado'], 2)) : 0,
+                'estado' => 'registrando',
+                'huella' => $huella,
+            ]);
+
+            return $this->conciliarCobroOffline($request, $delivery, $cobro);
+        }, 3);
+    }
+
+    private function conciliarCobroOffline(Request $request, TableroDeliveryService $delivery, CobroDeliveryOffline $cobro)
+    {
+        if ($cobro->orden_id === null) {
+            return $this->marcarCobroParaRevision($cobro, 'El pedido ya no está disponible.');
+        }
+
+        $request->merge([
+            'id_orden' => $cobro->orden_id,
+            'tipo_pago' => 'pago',
+            'metodo_pago' => $cobro->metodo_pago,
+            'saldo_esperado' => $cobro->saldo_esperado,
+            'monto_recibido' => $cobro->monto_recibido,
+        ]);
+        try {
+            $pago = $this->registrarPago($request, $delivery);
+        } catch (HttpExceptionInterface $error) {
+            if (!in_array($error->getStatusCode(), [403, 404, 409, 422], true)) throw $error;
+
+            return $this->marcarCobroParaRevision($cobro, $error->getMessage() ?: 'Revisa el cobro con caja.');
+        }
+        $recibo = $pago->getData(true);
+        if ($pago->getStatusCode() !== 201) {
+            return $this->marcarCobroParaRevision($cobro, $recibo['error'] ?? 'Revisa el cobro con caja.');
+        }
+
+        $cobro->update(['estado' => 'registrado', 'pago_id' => $recibo['pago']['id']]);
+
+        return $this->reciboCobroOffline($cobro);
+    }
+
+    private function marcarCobroParaRevision(CobroDeliveryOffline $cobro, string $motivo)
+    {
+        $cobro->update(['estado' => 'por_revisar', 'motivo' => $motivo]);
+
+        return $this->reciboCobroOffline($cobro);
+    }
+
+    private function reciboCobroOffline(CobroDeliveryOffline $cobro)
+    {
+        $saldo = $cobro->estado === 'registrado'
+            ? Orden::query()->find($cobro->orden_id)?->saldo_pendiente : null;
+
+        return response()->json([
+            'cobro' => $cobro->resumen(),
+            'saldo_pendiente' => $saldo === null ? null : round((float) $saldo, 2),
+        ])->header('Cache-Control', 'no-store');
     }
 
     private function registrarPago(Request $request, ?TableroDeliveryService $delivery = null)

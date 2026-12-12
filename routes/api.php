@@ -181,6 +181,7 @@ Route::middleware('jwt')->group(function () {
         Route::prefix('servicio/delivery')->group(function () {
             Route::get('/', [\App\Http\Controllers\TableroDeliveryController::class, 'index']);
             Route::post('ubicaciones', [\App\Http\Controllers\TableroDeliveryController::class, 'crearUbicacion']);
+            Route::post('cobros-sin-conexion', [PagoOrdenController::class, 'guardarCobroDeliveryOffline']);
             Route::post('sincronizar', [\App\Http\Controllers\TableroDeliveryController::class, 'sincronizar']);
             Route::patch('tarjetas/{orden}', [\App\Http\Controllers\TableroDeliveryController::class, 'actualizarTarjeta'])->whereNumber('orden');
             Route::get('tarjetas/{orden}/productos', [\App\Http\Controllers\TableroDeliveryController::class, 'productos'])->whereNumber('orden');
