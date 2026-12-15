@@ -666,4 +666,32 @@ class ServicioLogrosTest extends TestCase
   ], array_column(array_slice($actual['metas'], 0, 5), 'nombre'));
   $this->assertSame(array_slice(ServicioLogrosService::METAS_CINE, 5), array_slice($actual['metas'], 5));
  }
+ public function test_rotacion_del_17_de_diciembre_cambia_las_nueve_metas_y_conserva_el_historial(): void
+ {
+  $inicio = now()->setDate(2026, 12, 17)->startOfDay();
+  for ($i = 0; $i < 45; $i++) {
+   $this->close($this->order(), $this->a, 'mesa', $inicio->copy()->subSecond()->toDateTimeString());
+  }
+  $this->travelTo($inicio);
+  $service = app(ServicioLogrosService::class);
+  $anterior = $service->resumen($this->a->id, '2026-12-16');
+  $actual = $service->resumen($this->a->id, '2026-12-17');
+  $this->assertSame(45.0, $anterior['puntos']);
+  $this->assertSame(0.0, $actual['puntos']);
+  $this->assertSame('La Máscara', $anterior['metas'][4]['nombre']);
+  $this->assertSame('La lámpara del Genio', $anterior['metas'][8]['nombre']);
+  $this->assertSame(range(5, 45, 5), array_column($actual['metas'], 'cantidad'));
+  $this->assertSame([
+   'Los guantes de Rocky',
+   'El ámbar del dinosaurio',
+   'El escudo del Capitán América',
+   'El tridente de Aquaman',
+   'El anillo de portales',
+   'La Daga del Tiempo',
+   'La Estrella de la Muerte',
+   'TARS',
+   'La Varita de Saúco',
+  ], array_column($actual['metas'], 'nombre'));
+  $this->assertSame(array_column($actual['metas'], 'nombre'), array_column($actual['metas'], 'material'));
+ }
 }

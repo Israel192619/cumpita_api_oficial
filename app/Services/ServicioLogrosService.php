@@ -60,6 +60,17 @@ class ServicioLogrosService
             20 => 'La kryptonita de Superman',
             25 => 'La Máscara',
         ],
+        '2026-12-17' => [
+            5 => 'Los guantes de Rocky',
+            10 => 'El ámbar del dinosaurio',
+            15 => 'El escudo del Capitán América',
+            20 => 'El tridente de Aquaman',
+            25 => 'El anillo de portales',
+            30 => 'La Daga del Tiempo',
+            35 => 'La Estrella de la Muerte',
+            40 => 'TARS',
+            45 => 'La Varita de Saúco',
+        ],
     ];
 
     public static function metasParaFecha(string $fecha): array
