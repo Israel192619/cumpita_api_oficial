@@ -66,10 +66,10 @@ class ServicioLogrosService
             15 => 'El escudo del Capitán América',
             20 => 'El tridente de Aquaman',
             25 => 'La Daga del Tiempo',
-            30 => 'La Estrella de la Muerte',
-            35 => 'TARS',
-            40 => 'La Varita de Saúco',
-            45 => 'El anillo de portales',
+            30 => 'TARS',
+            35 => 'La Varita de Saúco',
+            40 => 'El anillo de portales',
+            45 => 'La Estrella de la Muerte',
         ],
     ];
 
