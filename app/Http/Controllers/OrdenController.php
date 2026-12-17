@@ -95,6 +95,7 @@ class OrdenController extends Controller
         $ordenes = Orden::query()
             ->select([
                 'ordenes.id', 'ordenes.cliente_id', 'ordenes.mesa_id', 'ordenes.numero_orden',
+                'ordenes.user_id',
                 'ordenes.tipo_orden', 'ordenes.tipo_flujo', 'ordenes.estado_preorden',
                 'ordenes.estado_solicitud', 'ordenes.fecha_orden', 'ordenes.fecha_programada',
                 'ordenes.preorden_activada_en', 'ordenes.subtotal', 'ordenes.descuento',
@@ -103,11 +104,13 @@ class OrdenController extends Controller
                 'ordenes.delivery_cambio_preparado_por', 'ordenes.delivery_cambio_preparado_en',
                 'ordenes.created_at', 'ordenes.entregada_en',
             ])
+            ->leftJoin('users as creador_orden', 'creador_orden.id', '=', 'ordenes.user_id')
             ->leftJoin('clientes', 'clientes.id', '=', 'ordenes.cliente_id')
             ->leftJoin('mesas', 'mesas.id', '=', 'ordenes.mesa_id')
             ->leftJoin('users as delivery_preparado_por', 'delivery_preparado_por.id', '=', 'ordenes.delivery_cambio_preparado_por')
             ->addSelect([
                 'clientes.nombre as cliente_nombre_resumen',
+                'creador_orden.name as creador_nombre_resumen',
                 'clientes.telefono as cliente_telefono_resumen',
                 'mesas.numero as mesa_numero_resumen',
                 'delivery_preparado_por.name as delivery_preparado_por_nombre_resumen',
@@ -137,6 +140,8 @@ class OrdenController extends Controller
                     'numero_orden' => $orden->numero_orden,
                     'cliente_id' => $orden->cliente_id,
                     'cliente_nombre' => $orden->cliente_nombre_resumen,
+                    'creado_por_id' => $orden->user_id !== null ? (int) $orden->user_id : null,
+                    'creado_por_nombre' => $orden->creador_nombre_resumen,
                     'cliente_telefono' => $orden->cliente_telefono_resumen,
                     'mesa_id' => $orden->mesa_id,
                     'mesa' => $orden->mesa_id ? ['id' => $orden->mesa_id, 'numero' => $orden->mesa_numero_resumen] : null,
