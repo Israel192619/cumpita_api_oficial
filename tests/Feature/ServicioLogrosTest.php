@@ -687,10 +687,10 @@ class ServicioLogrosTest extends TestCase
    'El escudo del Capitán América',
    'El tridente de Aquaman',
    'La Daga del Tiempo',
-   'La Estrella de la Muerte',
    'TARS',
    'La Varita de Saúco',
    'El anillo de portales',
+   'La Estrella de la Muerte',
   ], array_column($actual['metas'], 'nombre'));
   $this->assertSame(array_column($actual['metas'], 'nombre'), array_column($actual['metas'], 'material'));
  }
