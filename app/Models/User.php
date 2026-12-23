@@ -30,8 +30,26 @@ class User extends Authenticatable implements JWTSubject
             'email_verified_at' => 'datetime',
             'password' => 'hashed',
             'asignacion_delivery_automatica' => 'boolean',
+            'asignacion_mesa_automatica' => 'boolean',
+            'asignacion_llevar_automatica' => 'boolean',
+            'acceso_tablero_delivery' => 'boolean',
         ];
     }
+    public function recibeDestinoAutomaticamente(string $destino): bool
+    {
+        return match ($destino) {
+            'mesa' => $this->asignacion_mesa_automatica ?? true,
+            'llevar' => $this->asignacion_llevar_automatica ?? true,
+            'delivery' => (bool) $this->asignacion_delivery_automatica,
+            default => false,
+        };
+    }
+
+    public function tieneTableroDelivery(): bool
+    {
+        return $this->asignacion_delivery_automatica || $this->acceso_tablero_delivery;
+    }
+
     /**
      * Get the identifier that will be stored in the JWT token.
      */

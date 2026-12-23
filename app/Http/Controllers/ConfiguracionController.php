@@ -32,11 +32,15 @@ class ConfiguracionController extends Controller
                 'meseros_delivery' => User::query()
                     ->whereHas('role', fn ($query) => $query->whereRaw('LOWER(nombre) = ?', ['mesero']))
                     ->orderBy('name')
-                    ->get(['id', 'name', 'asignacion_delivery_automatica'])
+                    ->get(['id', 'name', 'asignacion_delivery_automatica', 'asignacion_mesa_automatica',
+                        'asignacion_llevar_automatica', 'acceso_tablero_delivery'])
                     ->map(fn (User $mesero) => [
                         'id' => (int) $mesero->id,
                         'nombre' => $mesero->name,
-                        'seleccionado' => (bool) $mesero->asignacion_delivery_automatica,
+                        'seleccionado' => $mesero->recibeDestinoAutomaticamente('delivery'),
+                        'mesa' => $mesero->recibeDestinoAutomaticamente('mesa'),
+                        'llevar' => $mesero->recibeDestinoAutomaticamente('llevar'),
+                        'tablero_delivery' => (bool) $mesero->acceso_tablero_delivery,
                     ])->values(),
             ],
         ]);
@@ -53,6 +57,13 @@ class ConfiguracionController extends Controller
             'servicio.modo_logros' => 'sometimes|required|boolean',
             'servicio.meseros_delivery_ids' => 'sometimes|required|array',
             'servicio.meseros_delivery_ids.*' => 'integer|distinct|exists:users,id',
+            'servicio.asignaciones_meseros' => 'sometimes|required|array|list',
+            'servicio.asignaciones_meseros.*' => 'required|array:id,mesa,llevar,delivery,tablero_delivery',
+            'servicio.asignaciones_meseros.*.id' => 'required|integer|distinct|exists:users,id',
+            'servicio.asignaciones_meseros.*.mesa' => 'required|boolean',
+            'servicio.asignaciones_meseros.*.llevar' => 'required|boolean',
+            'servicio.asignaciones_meseros.*.delivery' => 'required|boolean',
+            'servicio.asignaciones_meseros.*.tablero_delivery' => 'required|boolean',
             'servicio.caja_delivery_responsable_id' => 'sometimes|nullable|integer|exists:users,id',
         ]);
         $cajaResponsable = $data['servicio']['caja_delivery_responsable_id'] ?? null;
@@ -87,6 +98,25 @@ class ConfiguracionController extends Controller
                 (clone $meseros)->whereNotIn('id', $ids)->update(['asignacion_delivery_automatica' => false]);
                 $meseros->whereIn('id', $ids)->update(['asignacion_delivery_automatica' => true]);
             });
+        }
+        if (isset($data['servicio']['asignaciones_meseros'])) {
+            $asignaciones = collect($data['servicio']['asignaciones_meseros'])->keyBy('id');
+            DB::transaction(function () use ($asignaciones) {
+                $meseros = User::query()->whereIn('id', $asignaciones->keys())
+                    ->whereHas('role', fn ($query) => $query->whereRaw('LOWER(nombre) = ?', ['mesero']))
+                    ->orderBy('id')->lockForUpdate()->get();
+                abort_if($meseros->count() !== $asignaciones->count(), 422, 'Solo se pueden seleccionar usuarios con rol Mesero.');
+                foreach ($meseros as $mesero) {
+                    $opciones = $asignaciones->get($mesero->id);
+                    $mesero->forceFill([
+                        'asignacion_mesa_automatica' => $opciones['mesa'],
+                        'asignacion_llevar_automatica' => $opciones['llevar'],
+                        'asignacion_delivery_automatica' => $opciones['delivery'],
+                        // Delivery automático ya concede acceso por sí mismo.
+                        'acceso_tablero_delivery' => $opciones['tablero_delivery'],
+                    ])->save();
+                }
+            }, 3);
         }
         if (array_key_exists('caja_delivery_responsable_id', $data['servicio'] ?? [])) {
             DB::table('servicio_delivery_configuracion')->updateOrInsert(['id' => 1], ['caja_responsable_id' => $cajaResponsable]);

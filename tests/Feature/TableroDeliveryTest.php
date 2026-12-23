@@ -19,7 +19,7 @@ class TableroDeliveryTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_tablero_es_privado_e_incluye_entregas_y_ubicaciones_persistentes(): void
+    public function test_tablero_es_compartido_solo_entre_meseros_habilitados(): void
     {
         $mesero = $this->usuario('Mesero', true);
         $otro = $this->usuario('Mesero', true);
@@ -37,8 +37,8 @@ class TableroDeliveryTest extends TestCase
         $this->ingresar($noSeleccionado);
         $this->getJson($url)->assertForbidden();
         $this->ingresar($mesero);
-        $this->getJson($url)->assertOk()->assertJsonCount(2, 'pedidos')->assertJsonPath('pedidos.0.cliente', 'Cliente de prueba')
-            ->assertJsonFragment(['id' => $mixto])->assertJsonMissing(['id' => $ajeno]);
+        $this->getJson($url)->assertOk()->assertJsonCount(3, 'pedidos')->assertJsonPath('pedidos.0.cliente', 'Cliente de prueba')
+            ->assertJsonFragment(['id' => $mixto])->assertJsonFragment(['id' => $ajeno]);
         $this->postJson('/api/servicio/delivery/ubicaciones', ['nombre' => 'Centro'])->assertCreated();
         $centro = DB::table('servicio_delivery_ubicaciones')->where('mesero_id', $mesero->id)->value('id');
         $this->patchJson("/api/servicio/delivery/tarjetas/$pedido", ['ubicacion_id' => $centro])->assertNoContent();
@@ -46,10 +46,12 @@ class TableroDeliveryTest extends TestCase
         $this->getJson($url)->assertJsonPath('pedidos.0.ubicacion_id', $centro)->assertJsonPath('pedidos.0.platos_devueltos', true);
         $this->patchJson("/api/servicio/delivery/tarjetas/$pedido", ['ubicacion_id' => null])->assertNoContent();
         $this->getJson($url)->assertJsonPath('pedidos.0.ubicacion_id', null)->assertJsonPath('pedidos.0.platos_devueltos', true);
-        $this->patchJson("/api/servicio/delivery/tarjetas/$ajeno", ['platos_devueltos' => true])->assertForbidden();
         $this->ingresar($otro);
-        $this->patchJson("/api/servicio/delivery/tarjetas/$ajeno", ['ubicacion_id' => $centro])->assertUnprocessable();
-        $this->getJson("/api/servicio/delivery/tarjetas/$mixto/cobro")->assertForbidden();
+        $this->patchJson("/api/servicio/delivery/tarjetas/$ajeno", ['ubicacion_id' => $centro, 'platos_devueltos' => true])->assertNoContent();
+        $this->getJson("/api/servicio/delivery/tarjetas/$mixto/cobro")->assertOk();
+        $this->ingresar($mesero);
+        $this->getJson($url)->assertJsonPath('pedidos.1.ubicacion_id', $centro)
+            ->assertJsonPath('pedidos.1.platos_devueltos', true);
     }
 
     public function test_productos_agrupa_cantidades_y_excluye_otro_destino_del_mismo_pedido(): void
@@ -71,7 +73,7 @@ class TableroDeliveryTest extends TestCase
         $url = "/api/servicio/delivery/tarjetas/$pedido/productos";
         $this->getJson($url)->assertUnauthorized();
         $this->ingresar($otro);
-        $this->getJson($url)->assertForbidden();
+        $this->getJson($url)->assertOk();
         $this->ingresar($mesero);
         $this->getJson($url)->assertOk()->assertHeader('Cache-Control', 'no-store, private')->assertExactJson([
             'cantidad' => 3, 'entregadas' => 1,
@@ -107,7 +109,9 @@ class TableroDeliveryTest extends TestCase
         $this->assertDatabaseCount('servicio_delivery_comentarios', 1);
         $this->assertDatabaseCount('servicio_delivery_ubicaciones', 1);
         $this->ingresar($otro);
-        $this->postJson($url, $comentario)->assertForbidden();
+        $this->postJson($url, $comentario)->assertConflict();
+        $this->postJson($url, [...$comentario, 'id' => (string) Str::uuid()])->assertOk();
+        $this->assertDatabaseHas('servicio_delivery_comentarios', ['mesero_id' => $otro->id, 'orden_id' => $pedido]);
     }
 
     public function test_ordena_tarjetas_dentro_de_una_ubicacion_y_conserva_el_orden_al_reintentar(): void
@@ -139,7 +143,7 @@ class TableroDeliveryTest extends TestCase
             'ubicacion_id' => $centro, 'platos_devueltos' => true]);
     }
 
-    public function test_renombrar_mantiene_la_ubicacion_y_respeta_su_propietario(): void
+    public function test_renombrar_por_otro_mesero_mantiene_la_ubicacion(): void
     {
         $mesero = $this->usuario('Mesero', true);
         $otro = $this->usuario('Mesero', true);
@@ -159,7 +163,7 @@ class TableroDeliveryTest extends TestCase
         $this->assertDatabaseHas('servicio_delivery_tarjetas', ['orden_id' => $pedido, 'ubicacion_id' => $centro]);
 
         $this->ingresar($otro);
-        $this->postJson($url, $renombrar)->assertNotFound();
+        $this->postJson($url, [...$renombrar, 'id' => (string) Str::uuid(), 'nombre' => 'Centro compartido'])->assertOk();
     }
 
     public function test_archivar_conserva_el_nombre_y_las_fichas_de_otras_fechas(): void
@@ -191,7 +195,7 @@ class TableroDeliveryTest extends TestCase
         $borrarCentro = [...$archivar, 'id' => (string) Str::uuid(), 'ubicacion_id' => $centro];
         $this->postJson($url, $borrarCentro)->assertConflict()->assertJsonPath('requiere_confirmacion', true);
         $this->ingresar($otro);
-        $this->postJson($url, [...$borrarCentro, 'confirmado' => true])->assertNotFound();
+        $this->postJson($url, [...$borrarCentro, 'confirmado' => true])->assertOk();
         $this->ingresar($mesero);
         $confirmado = [...$borrarCentro, 'confirmado' => true];
         $this->postJson($url, $confirmado)->assertOk();
@@ -319,8 +323,8 @@ class TableroDeliveryTest extends TestCase
 
         $nuevo = [$puntos[1], ['latitud' => -17.3952, 'longitud' => -66.1589]];
         $this->ingresar($otro);
-        $this->postJson($url, [...$op, 'id' => (string) Str::uuid(), 'fecha' => $hoy, 'puntos' => $nuevo])->assertNotFound();
-        $this->getJson('/api/servicio/delivery?fecha='.$hoy)->assertJsonCount(0, 'ubicaciones');
+        $this->postJson($url, [...$op, 'id' => (string) Str::uuid(), 'fecha' => $hoy, 'puntos' => $nuevo])->assertOk();
+        $this->getJson('/api/servicio/delivery?fecha='.$hoy)->assertJsonPath('ubicaciones.0.recorrido.puntos', $nuevo);
 
         $this->ingresar($mesero);
         $this->postJson($url, [...$op, 'id' => (string) Str::uuid(), 'fecha' => $hoy, 'puntos' => $nuevo])->assertOk();
@@ -375,6 +379,7 @@ class TableroDeliveryTest extends TestCase
         $this->patchJson("/api/servicio/delivery/tarjetas/$ancla", ['ubicacion_id' => $centro])->assertNoContent();
         $grupo = ['id' => (string) Str::uuid(), 'tipo' => 'ordenar_grupo', 'ordenes' => [$segundo, $ajeno],
             'ubicacion_id' => $centro, 'antes_de' => $ancla, 'fecha' => today()->toDateString()];
+        DB::table('orden_detalles')->where('orden_id', $ajeno)->update(['destino_entrega' => 'mesa']);
         $this->postJson($url, $grupo)->assertForbidden();
         $this->assertDatabaseMissing('servicio_delivery_tarjetas', ['orden_id' => $segundo, 'ubicacion_id' => $centro]);
         $this->postJson($url, [...$grupo, 'ordenes' => [$segundo, $segundo]])->assertUnprocessable();
@@ -422,7 +427,7 @@ class TableroDeliveryTest extends TestCase
         $this->getJson($url)->assertForbidden();
     }
 
-    public function test_cobro_dividido_respeta_titular_de_delivery_y_registra_una_sola_operacion(): void
+    public function test_cobro_dividido_por_otro_mesero_habilitado_se_registra_una_vez(): void
     {
         $mesero = $this->usuario('Mesero', true);
         $otro = $this->usuario('Mesero', true);
@@ -433,9 +438,9 @@ class TableroDeliveryTest extends TestCase
             ['metodo_pago' => 'qr', 'monto_aplicado' => 35],
         ]];
         $this->ingresar($otro);
-        $this->postJson($url, $datos)->assertForbidden();
-        $this->ingresar($mesero);
         $this->postJson($url, $datos)->assertCreated()->assertJsonPath('saldo_pendiente', 0);
+        $this->assertDatabaseHas('pagos_ordenes', ['id_orden' => $pedido, 'user_id' => $otro->id]);
+        $this->ingresar($mesero);
         $this->postJson($url, $datos)->assertConflict();
         $this->assertDatabaseCount('pagos_ordenes', 2);
     }
@@ -446,7 +451,7 @@ class TableroDeliveryTest extends TestCase
         $cajero = $this->usuario('Cajero');
         $pedido = $this->pedido($mesero);
         $caja = Caja::create(['user_id' => $cajero->id, 'estado' => 'abierta', 'fecha_apertura' => now(), 'monto_apertura' => 50]);
-        DB::table('servicio_delivery_configuracion')->insert(['id' => 1, 'caja_responsable_id' => $cajero->id]);
+        DB::table('servicio_delivery_configuracion')->where('id', 1)->update(['caja_responsable_id' => $cajero->id]);
         $this->ingresar($mesero);
         $url = '/api/servicio/delivery/cobros-sin-conexion';
         $cobro = ['id' => (string) Str::uuid(), 'orden_id' => $pedido, 'metodo_pago' => 'efectivo',
@@ -470,7 +475,7 @@ class TableroDeliveryTest extends TestCase
         $cobro = ['id' => (string) Str::uuid(), 'orden_id' => $pedido, 'metodo_pago' => 'qr',
             'saldo_esperado' => 50, 'monto_recibido' => 20, 'referencia' => 'operación de prueba'];
 
-        $this->ingresar($otro);
+        $this->ingresar($this->usuario('Mesero'));
         $this->postJson($url, $cobro)->assertForbidden();
         $this->ingresar($mesero);
         $this->postJson($url, $cobro)->assertOk()->assertJsonPath('cobro.estado', 'registrado')
@@ -514,7 +519,7 @@ class TableroDeliveryTest extends TestCase
         $cajero = $this->usuario('Cajero');
         $pedido = $this->pedido($mesero);
         $caja = Caja::create(['user_id' => $cajero->id, 'estado' => 'abierta', 'fecha_apertura' => now(), 'monto_apertura' => 0]);
-        DB::table('servicio_delivery_configuracion')->insert(['id' => 1, 'caja_responsable_id' => $cajero->id]);
+        DB::table('servicio_delivery_configuracion')->where('id', 1)->update(['caja_responsable_id' => $cajero->id]);
         $this->ingresar($mesero);
         $url = '/api/servicio/delivery/sincronizar';
         $tablero = '/api/servicio/delivery?fecha='.today()->toDateString();
@@ -532,7 +537,7 @@ class TableroDeliveryTest extends TestCase
         $montos = [...$anotacion, 'id' => (string) Str::uuid(), 'revision_base' => $anotacion['id'],
             'monto_centavos' => 5000];
         $this->ingresar($otro);
-        $this->postJson($url, $montos)->assertForbidden();
+        $this->postJson($url, $montos)->assertConflict();
         $this->ingresar($mesero);
         $this->postJson($url, [...$montos, 'monto_centavos' => 6000])->assertUnprocessable();
         $this->postJson($url, $montos)->assertOk();
@@ -575,6 +580,69 @@ class TableroDeliveryTest extends TestCase
         ])->assertCreated()->assertJsonPath('saldo_pendiente', 30);
         $this->getJson('/api/servicio/delivery?fecha='.today()->toDateString())
             ->assertJsonPath('pedidos.0.pago', 'parcial')->assertJsonPath('pedidos.0.anotacion_cobro', null);
+    }
+
+    public function test_acceso_opcional_permite_cobrar_sin_recibir_fichas_y_usa_caja_compartida_aceptada(): void
+    {
+        $responsable = $this->usuario('Mesero', true);
+        $apoyo = $this->usuario('Mesero');
+        $admin = $this->usuario('Administrador');
+        $cajero = $this->usuario('Cajero');
+        $titularCaja = $this->usuario('Cajero');
+        $pedido = $this->pedido($responsable);
+        $caja = Caja::create(['user_id' => $titularCaja->id, 'estado' => 'abierta', 'fecha_apertura' => now(), 'monto_apertura' => 50]);
+        $caja->invitaciones()->attach($cajero->id, ['estado' => 'aceptada', 'asignado_por' => $titularCaja->id]);
+
+        $this->ingresar($admin);
+        $this->putJson('/api/configuracion', ['servicio' => [
+            'caja_delivery_responsable_id' => $cajero->id,
+            'asignaciones_meseros' => [
+                ['id' => $apoyo->id, 'mesa' => false, 'llevar' => false, 'delivery' => false, 'tablero_delivery' => true],
+                ['id' => $responsable->id, 'mesa' => false, 'llevar' => true, 'delivery' => true, 'tablero_delivery' => false],
+            ],
+        ]])->assertOk();
+
+        $this->assertFalse($apoyo->fresh()->recibeDestinoAutomaticamente('delivery'));
+        $this->assertTrue($apoyo->fresh()->tieneTableroDelivery());
+        $this->assertTrue($responsable->fresh()->tieneTableroDelivery());
+        $this->assertFalse($responsable->fresh()->recibeDestinoAutomaticamente('mesa'));
+        $this->assertTrue($responsable->fresh()->recibeDestinoAutomaticamente('llevar'));
+
+        $this->ingresar($apoyo);
+        $url = "/api/servicio/delivery/tarjetas/$pedido/cobro";
+        $this->getJson($url)->assertOk()->assertJsonPath('efectivo_habilitado', true);
+        $this->postJson($url, ['saldo_esperado' => 50, 'metodo_pago' => 'efectivo', 'monto_recibido' => 50])
+            ->assertCreated()->assertJsonPath('saldo_pendiente', 0);
+        $this->assertDatabaseHas('pagos_ordenes', ['id_orden' => $pedido, 'user_id' => $apoyo->id, 'caja_id' => $caja->id]);
+    }
+
+    public function test_reparto_automatico_salta_destinos_sin_mesero_y_conserva_fichas_asignadas(): void
+    {
+        $encargado = $this->usuario('Mesero', true);
+        $asistencia = $this->usuario('Mesero');
+        $encargado->forceFill(['asignacion_mesa_automatica' => false])->save();
+        $asistencia->forceFill([
+            'asignacion_mesa_automatica' => false,
+            'asignacion_llevar_automatica' => false,
+            'acceso_tablero_delivery' => true,
+        ])->save();
+
+        $mesa = $this->pedido($encargado, ['tipo_orden' => 'dine-in', 'mesero_id' => null]);
+        $llevar = $this->pedido($encargado, ['tipo_orden' => 'to-go', 'mesero_id' => null]);
+        $delivery = $this->pedido($encargado, ['mesero_id' => null]);
+        DB::table('orden_detalles')->where('orden_id', $mesa)->update(['destino_entrega' => 'mesa']);
+        DB::table('orden_detalles')->where('orden_id', $llevar)->update(['destino_entrega' => 'llevar']);
+
+        $reparto = app(\App\Services\ServicioAsignacionAutomaticaService::class);
+        $reparto->registrarYAsignar($asistencia, 'apoyo');
+        $reparto->registrarYAsignar($encargado, 'encargado');
+        $this->assertDatabaseHas('ordenes', ['id' => $mesa, 'mesero_id' => null]);
+        $this->assertDatabaseHas('ordenes', ['id' => $llevar, 'mesero_id' => $encargado->id]);
+        $this->assertDatabaseHas('ordenes', ['id' => $delivery, 'mesero_id' => $encargado->id]);
+
+        $encargado->forceFill(['asignacion_llevar_automatica' => false])->save();
+        $reparto->reasignarDisponibles();
+        $this->assertDatabaseHas('ordenes', ['id' => $llevar, 'mesero_id' => $encargado->id]);
     }
 
     private function usuario(string $rol, bool $seleccionado = false): User
