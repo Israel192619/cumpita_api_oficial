@@ -694,4 +694,33 @@ class ServicioLogrosTest extends TestCase
   ], array_column($actual['metas'], 'nombre'));
   $this->assertSame(array_column($actual['metas'], 'nombre'), array_column($actual['metas'], 'material'));
  }
+ public function test_rotacion_del_24_preserva_los_logros_anteriores_y_los_puntos(): void
+ {
+  $inicio = now()->setDate(2026, 12, 24)->startOfDay();
+  for ($i = 0; $i < 5; $i++) {
+   $this->close($this->order(), $this->a, 'mesa', $inicio->copy()->subSecond()->toDateTimeString());
+  }
+  $this->travelTo($inicio);
+  $service = app(ServicioLogrosService::class);
+  $anterior = $service->resumen($this->a->id, '2026-12-23');
+  $actual = $service->resumen($this->a->id, '2026-12-24');
+  $this->assertSame(5.0, $anterior['puntos']);
+  $this->assertSame('Los guantes de Rocky', $anterior['metas'][0]['nombre']);
+  $this->assertSame(0.0, $actual['puntos']);
+  $this->assertSame(range(5, 45, 5), array_column($actual['metas'], 'cantidad'));
+  $this->assertSame([
+   'La casa voladora de Up',
+   'La máquina de escribir de El resplandor',
+   'El Corazón del Océano',
+   'El huevo de Alien',
+   'El casco de Iron Man',
+   'La máscara del Depredador',
+   'El casco de Darth Vader',
+   'El endoesqueleto T-800',
+   'El monolito de 2001',
+  ], array_column($actual['metas'], 'nombre'));
+  $this->assertSame(array_column($actual['metas'], 'nombre'), array_column($actual['metas'], 'material'));
+  $this->assertSame($actual['metas'], ServicioLogrosService::metasParaFecha('2026-12-25'));
+ }
+
 }
