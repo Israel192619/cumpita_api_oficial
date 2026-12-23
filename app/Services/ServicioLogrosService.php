@@ -71,6 +71,17 @@ class ServicioLogrosService
             40 => 'El anillo de portales',
             45 => 'La Estrella de la Muerte',
         ],
+        '2026-12-24' => [
+            5 => 'La casa voladora de Up',
+            10 => 'La máquina de escribir de El resplandor',
+            15 => 'El Corazón del Océano',
+            20 => 'El huevo de Alien',
+            25 => 'El casco de Iron Man',
+            30 => 'La máscara del Depredador',
+            35 => 'El casco de Darth Vader',
+            40 => 'El endoesqueleto T-800',
+            45 => 'El monolito de 2001',
+        ],
     ];
 
     public static function metasParaFecha(string $fecha): array
