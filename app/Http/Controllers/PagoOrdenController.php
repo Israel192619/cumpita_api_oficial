@@ -50,6 +50,7 @@ class PagoOrdenController extends Controller
             'monto_recibido' => ['required', 'numeric', 'decimal:0,2', 'min:0.01', 'max:99999999.99'],
             'tipo_pago' => ['prohibited'],
             'revision_anotacion' => ['sometimes', 'uuid'],
+            'caja_esperada_id' => ['sometimes', 'integer', 'min:1'],
         ]);
         $request->merge(['id_orden' => $orden, 'tipo_pago' => 'pago']);
 
@@ -77,6 +78,7 @@ class PagoOrdenController extends Controller
         $huella = hash('sha256', json_encode($datos, JSON_THROW_ON_ERROR));
 
         return DB::transaction(function () use ($request, $delivery, $mesero, $datos, $huella) {
+            if ($datos['metodo_pago'] === 'efectivo') $delivery->bloquearConfiguracionCaja();
             $actual = User::query()->lockForUpdate()->findOrFail($mesero->id);
             $delivery->verificarMesero($actual);
             $anterior = CobroDeliveryOffline::query()->whereKey($datos['id'])->lockForUpdate()->first();
@@ -114,6 +116,7 @@ class PagoOrdenController extends Controller
             'metodo_pago' => $cobro->metodo_pago,
             'saldo_esperado' => $cobro->saldo_esperado,
             'monto_recibido' => $cobro->monto_recibido,
+            'caja_esperada_id' => null,
         ]);
         try {
             $pago = $this->registrarPago($request, $delivery);
@@ -162,6 +165,7 @@ class PagoOrdenController extends Controller
         ]);
 
         return DB::transaction(function () use ($request, $delivery, $revisionAnotacion) {
+            if ($request->metodo_pago === 'efectivo') $delivery?->bloquearConfiguracionCaja();
 
             $orden = Orden::lockForUpdate()->findOrFail($request->id_orden);
             $delivery?->verificarPedido($orden, $request->user('api'));
@@ -173,7 +177,7 @@ class PagoOrdenController extends Controller
             // una caja física abierta a la que el cajero está autorizado.
             if ($request->metodo_pago === 'efectivo') {
                 $usuarioId = auth('api')->id();
-                $caja = $delivery ? $delivery->cajaEfectivo(true) : Caja::where(function ($query) use ($usuarioId) {
+                $caja = $delivery ? $delivery->cajaParaCobro($request->filled('caja_esperada_id') ? $request->integer('caja_esperada_id') : null) : Caja::where(function ($query) use ($usuarioId) {
                         $query->where('user_id', $usuarioId)
                             ->orWhereHas('usuarios', fn ($usuarios) => $usuarios->where('users.id', $usuarioId));
                     })
@@ -183,8 +187,7 @@ class PagoOrdenController extends Controller
 
                 if (!$caja) {
                     return response()->json([
-                        'error' => $delivery ? 'La caja configurada para delivery no está disponible. Consulta con Administración.'
-                            : 'No tienes acceso a una caja abierta para registrar pagos en efectivo.'
+                        'error' => 'No tienes acceso a una caja abierta para registrar pagos en efectivo.'
                     ], 422);
                 }
 
@@ -333,6 +336,7 @@ class PagoOrdenController extends Controller
         $request->validate([
             'saldo_esperado' => ['required', 'numeric', 'decimal:0,2', 'min:0.01'],
             'revision_anotacion' => ['sometimes', 'uuid'],
+            'caja_esperada_id' => ['sometimes', 'integer', 'min:1'],
             'pagos.*.monto_aplicado' => ['numeric', 'decimal:0,2', 'max:99999999.99'],
             'pagos.*.monto_recibido' => ['nullable', 'numeric', 'decimal:0,2', 'max:99999999.99'],
         ]);
@@ -352,6 +356,9 @@ class PagoOrdenController extends Controller
         ]);
 
         return DB::transaction(function () use ($data, $request, $delivery) {
+            $incluyeEfectivo = in_array('efectivo', array_column($data['pagos'], 'metodo_pago'), true);
+            if ($incluyeEfectivo) $delivery?->bloquearConfiguracionCaja();
+
             $orden = Orden::lockForUpdate()->findOrFail($data['id_orden']);
             $delivery?->verificarPedido($orden, $request->user('api'));
             abort_if($orden->estado === 'cancelado', 422, 'No se pueden registrar pagos en una orden cancelada.');
@@ -378,17 +385,16 @@ class PagoOrdenController extends Controller
             abort_if($totalAplicado > $saldoActual, 422, 'Los pagos divididos superan el saldo pendiente.');
 
             $cajaId = null;
-            if ($partes->contains(fn ($pago) => $pago['metodo_pago'] === 'efectivo')) {
+            if ($incluyeEfectivo) {
                 $usuarioId = auth('api')->id();
-                $caja = $delivery ? $delivery->cajaEfectivo(true) : Caja::where(function ($query) use ($usuarioId) {
+                $caja = $delivery ? $delivery->cajaParaCobro($request->filled('caja_esperada_id') ? $request->integer('caja_esperada_id') : null) : Caja::where(function ($query) use ($usuarioId) {
                         $query->where('user_id', $usuarioId)
                             ->orWhereHas('usuarios', fn ($usuarios) => $usuarios->where('users.id', $usuarioId));
                     })
                     ->where('estado', 'abierta')
                     ->lockForUpdate()
                     ->first();
-                abort_unless($caja, 422, $delivery ? 'La caja configurada para delivery no está disponible. Consulta con Administración.'
-                    : 'No tienes acceso a una caja abierta para registrar pagos en efectivo.');
+                abort_unless($caja, 422, 'No tienes acceso a una caja abierta para registrar pagos en efectivo.');
                 $cajaId = $caja->id;
             }
 

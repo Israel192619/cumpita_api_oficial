@@ -471,10 +471,15 @@ class TableroDeliveryController extends Controller
             'detalles.producto:id,nombre', 'pagos'])->findOrFail($orden);
         $delivery->verificarPedido($pedido, $mesero);
 
+        $estadoCaja = $delivery->estadoCajaEfectivo();
+        $caja = $estadoCaja['caja'];
+
         return response()->json([
             'total' => (float) $pedido->total,
             'saldo' => round((float) $pedido->saldo_pendiente, 2),
-            'efectivo_habilitado' => $delivery->cajaEfectivo() !== null,
+            'efectivo_habilitado' => $caja !== null,
+            'caja_efectivo' => $caja ? ['id' => (int) $caja->id, 'responsable' => $caja->user?->name] : null,
+            'aviso_efectivo' => $estadoCaja['aviso'],
             'productos' => $pedido->detalles->map(fn ($detalle) => [
                 'id' => (int) $detalle->id,
                 'producto' => $detalle->producto?->nombre ?? 'Producto',

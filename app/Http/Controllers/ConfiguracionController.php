@@ -16,11 +16,22 @@ class ConfiguracionController extends Controller
     public function show(ConfiguracionService $configuracion)
     {
         $rol = mb_strtolower(trim(auth('api')->user()?->role?->nombre ?? ''));
-        $opcionesCaja = in_array($rol, ['admin', 'administrador', 'gerente'], true) ? [
-            'caja_delivery_responsable_id' => app(TableroDeliveryService::class)->responsableCajaId(),
-            'responsables_caja_delivery' => User::query()->whereHas('role', fn ($q) => $q->whereIn(DB::raw('LOWER(TRIM(nombre))'), self::ROLES_CAJA))
-                ->orderBy('name')->get(['id', 'name']),
-        ] : [];
+        $opcionesCaja = [];
+        if (in_array($rol, ['admin', 'administrador', 'gerente'], true)) {
+            $delivery = app(TableroDeliveryService::class);
+            $estado = $delivery->estadoCajaEfectivo();
+            $opcionesCaja = [
+                'caja_delivery_responsable_id' => $delivery->responsableCajaId(),
+                'responsables_caja_delivery' => User::query()
+                    ->whereHas('role', fn ($q) => $q->whereIn(DB::raw('LOWER(TRIM(nombre))'), self::ROLES_CAJA))
+                    ->orderBy('name')->get(['id', 'name']),
+                'caja_delivery_efectivo_id' => $estado['caja']?->id,
+                'cajas_delivery_abiertas' => $estado['cajas']->load('user:id,name')->map(fn ($caja) => [
+                    'id' => (int) $caja->id,
+                    'responsable' => $caja->user?->name,
+                ])->values(),
+            ];
+        }
 
         return response()->json([
             'pos' => ['editar_fecha_trabajo' => $configuracion->permiteFechaTrabajo()],
@@ -43,7 +54,7 @@ class ConfiguracionController extends Controller
                         'tablero_delivery' => (bool) $mesero->acceso_tablero_delivery,
                     ])->values(),
             ],
-        ]);
+        ])->header('Cache-Control', 'no-store');
     }
 
     public function update(Request $request, ConfiguracionService $configuracion)
@@ -64,7 +75,8 @@ class ConfiguracionController extends Controller
             'servicio.asignaciones_meseros.*.llevar' => 'required|boolean',
             'servicio.asignaciones_meseros.*.delivery' => 'required|boolean',
             'servicio.asignaciones_meseros.*.tablero_delivery' => 'required|boolean',
-            'servicio.caja_delivery_responsable_id' => 'sometimes|nullable|integer|exists:users,id',
+            'servicio.caja_delivery_responsable_id' => 'sometimes|nullable|integer|exists:users,id|prohibits:servicio.caja_delivery_efectivo_id',
+            'servicio.caja_delivery_efectivo_id' => 'sometimes|required|integer|min:1',
         ]);
         $cajaResponsable = $data['servicio']['caja_delivery_responsable_id'] ?? null;
         abort_if($cajaResponsable !== null && !User::whereKey($cajaResponsable)->whereHas('role',
@@ -118,8 +130,13 @@ class ConfiguracionController extends Controller
                 }
             }, 3);
         }
-        if (array_key_exists('caja_delivery_responsable_id', $data['servicio'] ?? [])) {
-            DB::table('servicio_delivery_configuracion')->updateOrInsert(['id' => 1], ['caja_responsable_id' => $cajaResponsable]);
+        if (isset($data['servicio']['caja_delivery_efectivo_id'])) {
+            app(TableroDeliveryService::class)->seleccionarCajaEfectivo((int) $data['servicio']['caja_delivery_efectivo_id']);
+        } elseif (array_key_exists('caja_delivery_responsable_id', $data['servicio'] ?? [])) {
+            DB::table('servicio_delivery_configuracion')->where('id', 1)->update([
+                'caja_responsable_id' => $cajaResponsable,
+                'caja_efectivo_id' => null,
+            ]);
         }
         if (array_key_exists('modo_logros', $data['servicio'] ?? [])) {
             DB::table('configuraciones')->updateOrInsert(['clave' => 'servicio.modo_logros'], ['valor' => $data['servicio']['modo_logros']]);
