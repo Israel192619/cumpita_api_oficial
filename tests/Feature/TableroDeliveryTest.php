@@ -645,6 +645,58 @@ class TableroDeliveryTest extends TestCase
         $this->assertDatabaseHas('ordenes', ['id' => $llevar, 'mesero_id' => $encargado->id]);
     }
 
+    public function test_el_efectivo_usa_caja_unica_y_requiere_seleccion_si_hay_varias(): void
+    {
+        $admin = $this->usuario('Administrador');
+        $cajero = $this->usuario('Cajero');
+        $otro = $this->usuario('Cajero');
+        $mesero = $this->usuario('Mesero', true);
+        $pedido = $this->pedido($mesero);
+        $url = "/api/servicio/delivery/tarjetas/$pedido/cobro";
+        $pago = ['saldo_esperado' => 50, 'metodo_pago' => 'efectivo', 'monto_recibido' => 20];
+
+        $this->ingresar($mesero);
+        $this->getJson($url)->assertOk()->assertJsonPath('efectivo_habilitado', false)
+            ->assertJsonPath('caja_efectivo', null);
+        $this->postJson($url, $pago)->assertUnprocessable();
+
+        $primera = Caja::create(['user_id' => $cajero->id, 'estado' => 'abierta', 'fecha_apertura' => now(), 'monto_apertura' => 50]);
+        $primera->invitaciones()->attach($otro->id, ['estado' => 'aceptada', 'asignado_por' => $cajero->id]);
+        $this->ingresar($admin);
+        $this->getJson('/api/configuracion')->assertOk()->assertJsonCount(1, 'servicio.cajas_delivery_abiertas')
+            ->assertJsonPath('servicio.caja_delivery_efectivo_id', $primera->id);
+        $this->ingresar($mesero);
+        $this->getJson($url)->assertOk()->assertJsonPath('caja_efectivo.id', $primera->id);
+
+        $segunda = Caja::create(['user_id' => $otro->id, 'estado' => 'abierta', 'fecha_apertura' => now(), 'monto_apertura' => 50]);
+        $this->postJson($url, [...$pago, 'caja_esperada_id' => $primera->id])->assertConflict();
+        $this->postJson($url, $pago)->assertUnprocessable();
+        $this->postJson($url, [...$pago, 'metodo_pago' => 'qr', 'monto_recibido' => 5])->assertCreated();
+        $this->putJson('/api/configuracion', ['servicio' => ['caja_delivery_efectivo_id' => $segunda->id]])->assertForbidden();
+
+        $this->ingresar($admin);
+        $this->putJson('/api/configuracion', ['servicio' => ['caja_delivery_efectivo_id' => $segunda->id]])
+            ->assertOk()->assertJsonCount(2, 'servicio.cajas_delivery_abiertas')
+            ->assertJsonPath('servicio.caja_delivery_efectivo_id', $segunda->id);
+
+        $this->ingresar($mesero);
+        $this->postJson("/api/servicio/delivery/tarjetas/$pedido/cobro-dividido", [
+            'saldo_esperado' => 45, 'caja_esperada_id' => $segunda->id,
+            'pagos' => [['metodo_pago' => 'efectivo', 'monto_aplicado' => 10], ['metodo_pago' => 'qr', 'monto_aplicado' => 5]],
+        ])->assertCreated()->assertJsonPath('saldo_pendiente', 30);
+        $this->assertDatabaseHas('pagos_ordenes', ['id_orden' => $pedido, 'caja_id' => $segunda->id, 'monto_pagado' => 10]);
+        $this->assertDatabaseHas('pagos_ordenes', ['id_orden' => $pedido, 'caja_id' => null, 'metodo_pago' => 'qr']);
+
+        $this->ingresar($otro);
+        $this->postJson("/api/cajas/{$segunda->id}/cerrar", ['monto_cierre' => 60])->assertOk();
+        $this->ingresar($mesero);
+        $this->getJson($url)->assertOk()->assertJsonPath('caja_efectivo.id', $primera->id);
+        $this->postJson($url, [...$pago, 'saldo_esperado' => 30, 'caja_esperada_id' => $segunda->id])->assertConflict();
+        $this->assertDatabaseCount('pagos_ordenes', 3);
+        $this->postJson($url, [...$pago, 'saldo_esperado' => 30, 'caja_esperada_id' => $primera->id])->assertCreated();
+        $this->assertDatabaseHas('pagos_ordenes', ['id_orden' => $pedido, 'caja_id' => $primera->id, 'monto_pagado' => 20]);
+    }
+
     private function usuario(string $rol, bool $seleccionado = false): User
     {
         return User::factory()->create([

@@ -6,6 +6,7 @@ use App\Models\Caja;
 use App\Models\Orden;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 
 class TableroDeliveryService
@@ -54,19 +55,70 @@ class TableroDeliveryService
         return $id === null ? null : (int) $id;
     }
 
-    public function cajaEfectivo(bool $bloquear = false): ?Caja
+    /** @return array{caja: ?Caja, cajas: Collection, aviso: ?string} */
+    public function estadoCajaEfectivo(bool $bloquear = false): array
     {
-        $id = $this->responsableCajaId();
-        if ($id === null) return null;
+        $configuracion = DB::table('servicio_delivery_configuracion')->where('id', 1)
+            ->when($bloquear, fn ($q) => $q->lockForUpdate())->first();
+        $abiertas = Caja::query()->where('estado', 'abierta')->orderBy('id')
+            ->when($bloquear, fn ($q) => $q->lockForUpdate())->get();
+        $caja = $abiertas->count() === 1 ? $abiertas->first() : null;
 
-        $abiertas = Caja::query()->where('estado', 'abierta')->orderBy('id');
-        $propias = (clone $abiertas)->where('user_id', $id)
-            ->when($bloquear, fn ($q) => $q->lockForUpdate())->limit(2)->get();
-        if ($propias->isNotEmpty()) return $propias->count() === 1 ? $propias->first() : null;
+        if ($abiertas->count() > 1) {
+            if ($configuracion?->caja_efectivo_id) {
+                $caja = $abiertas->find($configuracion->caja_efectivo_id);
+            } elseif ($configuracion?->caja_responsable_id) {
+                // Respeta la selección anterior si identifica una sola caja física.
+                $caja = $this->cajaDelResponsable($abiertas, (int) $configuracion->caja_responsable_id);
+            }
+        }
 
-        $compartidas = $abiertas->whereHas('usuarios', fn ($usuarios) => $usuarios->whereKey($id))
-            ->when($bloquear, fn ($q) => $q->lockForUpdate())->limit(2)->get();
+        $aviso = $caja ? null : ($abiertas->isEmpty()
+            ? 'Abre una caja para registrar los cobros de Delivery en efectivo.'
+            : 'Hay varias cajas abiertas. Elige una en Administración → Configuración para cobrar en efectivo.');
 
-        return $compartidas->count() === 1 ? $compartidas->first() : null;
+        return ['caja' => $caja, 'cajas' => $abiertas, 'aviso' => $aviso];
+    }
+
+    private function cajaDelResponsable(Collection $abiertas, int $responsable): ?Caja
+    {
+        $propias = $abiertas->where('user_id', $responsable);
+        if ($propias->isNotEmpty()) {
+            return $propias->count() === 1 ? $propias->first() : null;
+        }
+
+        $compartidas = Caja::query()->whereKey($abiertas->modelKeys())
+            ->whereHas('usuarios', fn ($usuarios) => $usuarios->whereKey($responsable))->pluck('id');
+
+        return $compartidas->count() === 1 ? $abiertas->find($compartidas->first()) : null;
+    }
+
+    public function bloquearConfiguracionCaja(): void
+    {
+        DB::table('servicio_delivery_configuracion')->where('id', 1)->lockForUpdate()->first();
+    }
+
+    public function seleccionarCajaEfectivo(int $id): void
+    {
+        DB::transaction(function () use ($id) {
+            $this->bloquearConfiguracionCaja();
+            abort_unless(Caja::query()->whereKey($id)->where('estado', 'abierta')->lockForUpdate()->first(),
+                422, 'Esa caja se cerró. Elige otra caja abierta.');
+            DB::table('servicio_delivery_configuracion')->where('id', 1)->update([
+                'caja_efectivo_id' => $id,
+                'caja_responsable_id' => null,
+            ]);
+        }, 3);
+    }
+
+    public function cajaParaCobro(?int $esperada): Caja
+    {
+        $estado = $this->estadoCajaEfectivo(true);
+        $caja = $estado['caja'];
+        abort_if($esperada !== null && (int) $caja?->id !== $esperada, 409,
+            'La caja de efectivo cambió. Vuelve a abrir el cobro para confirmar dónde se registrará.');
+        abort_unless($caja, 422, $estado['aviso']);
+
+        return $caja;
     }
 }
