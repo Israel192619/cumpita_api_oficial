@@ -8,7 +8,7 @@ use Illuminate\Support\Str;
 
 class UbicacionesDeliveryService
 {
-    public function paraFecha(int $mesero, string $fecha): Collection
+    public function paraFecha(string $fecha): Collection
     {
         $versiones = DB::table('servicio_delivery_ubicacion_versiones')
             ->where('fecha', '<=', $fecha)->groupBy('ubicacion_id')
@@ -18,13 +18,13 @@ class UbicacionesDeliveryService
             ->join('servicio_delivery_ubicacion_versiones as v', function ($join) {
                 $join->on('v.ubicacion_id', '=', 'u.id')->on('v.fecha', '=', 'ultima.fecha');
             })
-            ->where('u.mesero_id', $mesero)->orderBy('u.id')
+            ->orderBy('u.id')
             ->get(['u.id', 'v.nombre', 'v.archivada'])->keyBy('id');
     }
 
     public function crear(int $mesero, string $fecha, string $nombre, bool $reutilizar = true): object
     {
-        $existente = $this->paraFecha($mesero, $fecha)->first(fn ($item) => mb_strtolower($item->nombre) === mb_strtolower($nombre));
+        $existente = $this->paraFecha($fecha)->first(fn ($item) => mb_strtolower($item->nombre) === mb_strtolower($nombre));
         if ($existente) {
             abort_unless($reutilizar && !$existente->archivada, 422, 'Ya existe una ubicación con ese nombre.');
             return $existente;
@@ -61,9 +61,9 @@ class UbicacionesDeliveryService
         ]);
     }
 
-    public function guardarRecorrido(int $mesero, int $ubicacion, string $fecha, array $puntos): void
+    public function guardarRecorrido(int $ubicacion, string $fecha, array $puntos): void
     {
-        abort_unless($this->paraFecha($mesero, $fecha)->has($ubicacion), 404, 'Ya no existe esa ubicación.');
+        abort_unless($this->paraFecha($fecha)->has($ubicacion), 404, 'Ya no existe esa ubicación.');
         abort_if(count($puntos) === 1, 422, 'Marca al menos dos puntos para guardar el recorrido.');
         $coordenadas = array_map(fn (array $punto) => [
             'latitud' => round((float) $punto['latitud'], 6), 'longitud' => round((float) $punto['longitud'], 6),
@@ -77,7 +77,7 @@ class UbicacionesDeliveryService
         );
     }
 
-    public function recuerdos(int $mesero, string $fecha, Collection $clientes): Collection
+    public function recuerdos(string $fecha, Collection $clientes): Collection
     {
         $clientes = $clientes->filter()->unique()->values();
         if ($clientes->isEmpty()) return collect();
@@ -85,7 +85,7 @@ class UbicacionesDeliveryService
         return DB::table('ordenes as o')
             ->join('servicio_delivery_tarjetas as t', 't.orden_id', '=', 'o.id')
             ->join('servicio_delivery_ubicaciones as u', 'u.id', '=', 't.ubicacion_recordada_id')
-            ->where('u.mesero_id', $mesero)->whereIn('o.cliente_id', $clientes)
+            ->whereIn('o.cliente_id', $clientes)
             ->where('o.estado', '<>', 'cancelado')
             ->whereRaw('DATE(COALESCE(o.preorden_activada_en, o.fecha_orden, o.created_at)) < ?', [$fecha])
             ->orderByRaw('DATE(COALESCE(o.preorden_activada_en, o.fecha_orden, o.created_at)) DESC')

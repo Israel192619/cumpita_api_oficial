@@ -99,7 +99,7 @@ class ServicioController extends Controller
 
         return response()->json([
             'cola_estaciones' => app(\App\Services\ServicioColaEstacionesService::class)->construir($ordenes, $fichasActivas),
-            'tablero_delivery_habilitado' => $esMesero && (bool) $usuario->asignacion_delivery_automatica,
+            'tablero_delivery_habilitado' => $esMesero && $usuario->tieneTableroDelivery(),
             'disponibles' => $fichasActivas->whereNull('mesero_id')->values(),
             'mis_fichas' => $esMesero
                 ? $fichasActivas->where('mesero_id', $usuario->id)->values()

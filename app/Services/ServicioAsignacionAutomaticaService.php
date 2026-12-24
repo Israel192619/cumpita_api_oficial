@@ -119,14 +119,11 @@ class ServicioAsignacionAutomaticaService
             ->values();
         if ($idsActivos->isEmpty()) return collect();
 
-        $meseros = User::query()
-            ->whereIn('id', $idsActivos)
-            ->whereHas('role', fn ($query) => $query->whereRaw('LOWER(nombre) = ?', ['mesero']))
-            ->orderBy('id')->get(['id', 'asignacion_delivery_automatica']);
-        if ($meseros->isEmpty()) return collect();
-
-        return DB::transaction(function () use ($meseros, $fecha) {
-            DB::table('users')->whereIn('id', $meseros->pluck('id'))->orderBy('id')->lockForUpdate()->get(['id']);
+        return DB::transaction(function () use ($idsActivos, $fecha) {
+            $meseros = User::query()->whereIn('id', $idsActivos)
+                ->whereHas('role', fn ($query) => $query->whereRaw('LOWER(nombre) = ?', ['mesero']))
+                ->orderBy('id')->lockForUpdate()->get();
+            if ($meseros->isEmpty()) return collect();
 
             $cargas = [];
             foreach ($meseros as $mesero) $cargas[$mesero->id] ??= 0;
@@ -171,19 +168,13 @@ class ServicioAsignacionAutomaticaService
                     if ($esMixta && $orden->asignacionesServicio->contains('destino_entrega', $destino)) continue;
                     if (!$esMixta && $orden->mesero_id) continue;
 
-                    $candidatos = $destino === 'delivery'
-                        ? $meseros->filter(fn ($item) => (bool) $item->asignacion_delivery_automatica)
-                        : $meseros;
-                    $mesero = $candidatos
-                        ->filter(fn ($item) => $cargas[$item->id] < self::MAX_FICHAS_AUTOMATICAS)
+                    $mesero = $meseros
+                        ->filter(fn (User $item) => $item->recibeDestinoAutomaticamente($destino)
+                            && $cargas[$item->id] < self::MAX_FICHAS_AUTOMATICAS)
                         ->sortBy(fn ($item) => sprintf('%05d-%010d', $cargas[$item->id], $item->id))
                         ->first();
-                    // Un delivery sin repartidor automático elegible permanece en
-                    // la cola común, pero no debe frenar el reparto de las demás fichas.
-                    if (!$mesero) {
-                        if ($destino === 'delivery') continue;
-                        break 2;
-                    }
+                    // Un destino sin candidatos queda en cola sin frenar a los demás.
+                    if (!$mesero) continue;
 
                     if ($esMixta) {
                         OrdenServicioAsignacion::create([

@@ -21,8 +21,7 @@ class PreordenAsignacionService
             ->when($soloOrdenId, fn ($q) => $q->whereKey($soloOrdenId))
             ->where(fn ($q) => $q->whereNull('mesero_id')
                 ->orWhereNotIn('mesero_id', $idsActivos)
-                ->orWhereDoesntHave('mesero.role', fn ($r) => $r->whereRaw('LOWER(nombre) = ?', ['mesero']))
-                ->orWhere(fn ($d) => $d->where('tipo_orden', 'delivery')->whereDoesntHave('mesero', fn ($m) => $m->where('asignacion_delivery_automatica', true))))
+                ->orWhereDoesntHave('mesero.role', fn ($r) => $r->whereRaw('LOWER(nombre) = ?', ['mesero'])))
             ->exists();
         if (!$necesitaAsignacion) return collect();
         $asignadas = DB::transaction(function () use ($soloOrdenId, $idsActivos, $presencia) {
@@ -37,11 +36,15 @@ class PreordenAsignacionService
             $cargas = array_fill_keys($meseros->modelKeys(), 0);
             foreach ($pendientes as $orden) if (isset($cargas[$orden->mesero_id])) $cargas[$orden->mesero_id]++;
             $asignadas = collect();
+            $destinos = app(OrdenDestinoService::class);
             foreach ($pendientes as $orden) {
                 if ($soloOrdenId && $orden->id !== $soloOrdenId) continue;
-                $candidatos = $meseros->filter(fn ($m) => $idsActivos->contains($m->id)
-                    && ($orden->tipo_orden !== 'delivery' || (bool) $m->asignacion_delivery_automatica));
-                if ($orden->mesero_id && $candidatos->contains('id', $orden->mesero_id)) continue;
+                if ($orden->mesero_id && $idsActivos->contains($orden->mesero_id)
+                    && $meseros->contains('id', $orden->mesero_id)) continue;
+
+                $destino = $destinos->destinoPredeterminado($orden);
+                $candidatos = $meseros->filter(fn (User $m) => $idsActivos->contains($m->id)
+                    && $m->recibeDestinoAutomaticamente($destino));
                 $antes = $orden->mesero_id;
                 if (isset($cargas[$antes])) $cargas[$antes]--;
                 $mesero = $candidatos->reject(fn ($m) => $presencia->enPausaDeAsignacion($m->id))
@@ -80,10 +83,10 @@ class PreordenAsignacionService
             ->whereIn('id', app(ServicioAsignacionAutomaticaService::class)->meserosConSesionActiva())
             ->whereHas('role', fn ($q) => $q->whereRaw('LOWER(nombre) = ?', ['mesero']))->first();
         if (!$mesero) { $orden->update(['mesero_id' => null, 'tomada_en' => null]); return; }
-        $destinos = $orden->detalles->pluck('destino_entrega')->filter()->unique();
+        $destinos = app(OrdenDestinoService::class)->destinosActuales($orden);
         if ($destinos->count() <= 1) return;
         foreach ($destinos as $destino) {
-            if ($destino === 'delivery' && !$mesero->asignacion_delivery_automatica) continue;
+            if (!$mesero->recibeDestinoAutomaticamente($destino)) continue;
             OrdenServicioAsignacion::firstOrCreate(['orden_id' => $orden->id, 'destino_entrega' => $destino], ['mesero_id' => $mesero->id, 'tomada_en' => now()]);
         }
         $orden->update(['mesero_id' => null, 'tomada_en' => null]);

@@ -12,7 +12,7 @@ class TableroDeliveryService
 {
     public function habilitado(?User $mesero): bool
     {
-        return $mesero?->asignacion_delivery_automatica
+        return $mesero?->tieneTableroDelivery()
             && mb_strtolower(trim($mesero->role?->nombre ?? '')) === 'mesero';
     }
 
@@ -21,28 +21,21 @@ class TableroDeliveryService
         abort_unless($this->habilitado($mesero), 403, 'Administración debe habilitarte para delivery.');
     }
 
-    public function pedidos(User $mesero, string $fecha): Builder
+    public function pedidos(string $fecha): Builder
     {
         return Orden::query()->operativas()->deFechaOperativa($fecha)
             ->where('estado', '<>', 'cancelado')
-            ->where(fn ($q) => $q->where('mesero_id', $mesero->id)->orWhereHas(
-                'asignacionesServicio', fn ($q) => $q->where('destino_entrega', 'delivery')->where('mesero_id', $mesero->id)
-            ));
+            ->where(fn ($q) => $q->where('tipo_orden', 'delivery')
+                ->orWhereHas('detalles', fn ($detalle) => $detalle->where('destino_entrega', 'delivery')));
     }
 
-    /** Misma responsabilidad por destino que en Servicio. En una orden mixta solo cuenta la ficha de delivery. */
-    public function esResponsable(Orden $orden, User $mesero): bool
+    public function esDelivery(Orden $orden): bool
     {
-        $orden->loadMissing(['detalles', 'asignacionesServicio']);
-        $destinos = app(OrdenDestinoService::class)->normalizarDestinos($orden, $orden->detalles->pluck('destino_entrega'));
+        $orden->loadMissing('detalles');
 
-        if (!$destinos->contains('delivery')) return false;
-
-        $id = $destinos->count() > 1
-            ? $orden->asignacionesServicio->firstWhere('destino_entrega', 'delivery')?->mesero_id
-            : $orden->mesero_id;
-
-        return (int) $id === (int) $mesero->id;
+        return app(OrdenDestinoService::class)
+            ->normalizarDestinos($orden, $orden->detalles->pluck('destino_entrega'))
+            ->contains('delivery');
     }
 
     public function verificarPedido(Orden $orden, ?User $mesero): void
@@ -51,7 +44,7 @@ class TableroDeliveryService
         abort_unless($orden->estado !== 'cancelado'
             && in_array($orden->estado_solicitud, [null, 'aceptada'], true)
             && ($orden->tipo_flujo !== 'preorden' || $orden->estado_preorden === 'activada')
-            && $this->esResponsable($orden, $mesero), 403, 'Esta ficha de delivery ya no está asignada a tu sesión.');
+            && $this->esDelivery($orden), 403, 'Este pedido ya no está disponible en el tablero de delivery.');
     }
 
     public function responsableCajaId(): ?int
@@ -66,9 +59,14 @@ class TableroDeliveryService
         $id = $this->responsableCajaId();
         if ($id === null) return null;
 
-        $cajas = Caja::query()->where('user_id', $id)->where('estado', 'abierta')->orderBy('id')
+        $abiertas = Caja::query()->where('estado', 'abierta')->orderBy('id');
+        $propias = (clone $abiertas)->where('user_id', $id)
+            ->when($bloquear, fn ($q) => $q->lockForUpdate())->limit(2)->get();
+        if ($propias->isNotEmpty()) return $propias->count() === 1 ? $propias->first() : null;
+
+        $compartidas = $abiertas->whereHas('usuarios', fn ($usuarios) => $usuarios->whereKey($id))
             ->when($bloquear, fn ($q) => $q->lockForUpdate())->limit(2)->get();
 
-        return $cajas->count() === 1 ? $cajas->first() : null;
+        return $compartidas->count() === 1 ? $compartidas->first() : null;
     }
 }
