@@ -91,6 +91,53 @@ class DashboardControllerTest extends TestCase
             ->assertUnprocessable();
     }
 
+    public function test_actividad_separa_dias_trabajados_de_cobros_y_saldos(): void
+    {
+        $this->travelTo(\Carbon\Carbon::parse('2026-12-10 00:05:00', 'America/La_Paz'));
+        $admin = User::factory()->create(['role_id' => Role::create(['nombre' => 'Administrador'])->id]);
+        $mesero = User::factory()->create(['role_id' => Role::create(['nombre' => 'Mesero'])->id]);
+        $base = [
+            'user_id' => $admin->id, 'subtotal' => 120, 'descuento' => 0, 'total' => 120,
+            'estado' => 'pendiente', 'estado_pago' => 'pendiente', 'tipo_flujo' => 'normal',
+        ];
+        $orden = Orden::create(array_replace($base, ['numero_orden' => 1, 'fecha_orden' => '2026-11-30 23:55:00']));
+        Orden::create(array_replace($base, [
+            'numero_orden' => 2, 'tipo_flujo' => 'preorden', 'estado_preorden' => 'activada',
+            'fecha_orden' => '2026-12-02 10:00:00', 'preorden_activada_en' => '2026-12-03 12:00:00',
+        ]));
+        Orden::create(array_replace($base, [
+            'numero_orden' => 3, 'tipo_flujo' => 'preorden', 'estado_preorden' => 'programada',
+            'fecha_orden' => '2026-12-04 10:00:00',
+        ]));
+        Orden::create(array_replace($base, ['numero_orden' => 4, 'fecha_orden' => '2026-12-04 10:00:00', 'estado' => 'cancelado']));
+        Orden::create(array_replace($base, ['numero_orden' => 5, 'fecha_orden' => '2026-12-04 10:00:00', 'estado_solicitud' => 'pendiente']));
+        foreach ([['qr', 'pago', 80], ['efectivo', 'pago', 20], ['qr', 'devolucion', -10]] as [$metodo, $tipo, $monto]) {
+            PagoOrden::create([
+                'id_orden' => $orden->id, 'metodo_pago' => $metodo, 'tipo_pago' => $tipo,
+                'monto_recibido' => $monto, 'monto_pagado' => $monto, 'cambio_devuelto' => 0,
+                'fecha_pago' => '2026-12-01 00:10:00',
+            ]);
+        }
+
+        $url = '/api/dashboard/actividad?mes=2026-12';
+        $this->withToken(JWTAuth::fromUser($mesero))->getJson($url)->assertForbidden();
+        $this->withToken(JWTAuth::fromUser($admin))->getJson($url)
+            ->assertOk()
+            ->assertJsonPath('hoy', '2026-12-10')
+            ->assertExactJson([
+                'hoy' => '2026-12-10',
+                'dias' => [
+                    ['fecha' => '2026-11-30', 'ordenes' => 1, 'movimientos' => 0,
+                        'vendido' => 120, 'saldo_actual' => 30, 'cobrado' => 0],
+                    ['fecha' => '2026-12-01', 'ordenes' => 0, 'movimientos' => 3,
+                        'vendido' => 0, 'saldo_actual' => 0, 'cobrado' => 90],
+                    ['fecha' => '2026-12-03', 'ordenes' => 1, 'movimientos' => 0,
+                        'vendido' => 120, 'saldo_actual' => 120, 'cobrado' => 0],
+                ],
+            ]);
+        $this->getJson('/api/dashboard/actividad?mes=2026-13')->assertUnprocessable();
+    }
+
     public function test_no_suma_apertura_antigua_si_se_cierra_hoy_y_se_abre_otra_caja(): void
     {
         $admin = User::factory()->create(['role_id' => Role::create(['nombre' => 'Administrador'])->id]);
