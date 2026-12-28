@@ -148,6 +148,50 @@ class DashboardController extends Controller
         ]);
     }
 
+    public function actividad(Request $request)
+    {
+        $data = $request->validate(['mes' => ['required', 'date_format:Y-m']]);
+        $mes = Carbon::createFromFormat('!Y-m', $data['mes']);
+        $hoy = now()->toDateString();
+        // Incluye las semanas completas de los extremos y su comparación anterior.
+        $desde = $mes->copy()->startOfWeek(Carbon::MONDAY)->subWeek();
+        $hasta = $mes->copy()->endOfMonth()->endOfWeek(Carbon::SUNDAY);
+        $fechaOperativa = "CASE WHEN tipo_flujo = 'preorden' THEN COALESCE(preorden_activada_en, fecha_orden, created_at) "
+            ."ELSE COALESCE(fecha_orden, created_at) END";
+
+        $ordenes = Orden::query()->operativas()->where('estado', '!=', 'cancelado')
+            ->whereRaw("($fechaOperativa) BETWEEN ? AND ?", [$desde, $hasta])
+            ->select('total')->selectRaw("DATE($fechaOperativa) AS fecha")
+            ->selectSub(PagoOrden::query()->whereColumn('id_orden', 'ordenes.id')
+                ->selectRaw('COALESCE(SUM(monto_pagado), 0)'), 'pagado');
+
+        $ventasPorDia = DB::query()->fromSub($ordenes, 'ordenes_del_periodo')
+            ->select('fecha')->selectRaw('COUNT(*) AS ordenes, SUM(total) AS vendido')
+            ->selectRaw('SUM(CASE WHEN total > pagado THEN total - pagado ELSE 0 END) AS saldo')
+            ->groupBy('fecha')->get()->keyBy('fecha');
+
+        $pagosPorDia = PagoOrden::query()->whereBetween('fecha_pago', [$desde, $hasta])
+            ->selectRaw('DATE(fecha_pago) AS fecha, COUNT(*) AS movimientos, SUM(monto_pagado) AS cobrado')
+            ->groupByRaw('DATE(fecha_pago)')->get()->keyBy('fecha');
+
+        $dias = $ventasPorDia->keys()->merge($pagosPorDia->keys())->unique()->sort()->values()
+            ->map(function (string $fecha) use ($ventasPorDia, $pagosPorDia) {
+                $venta = $ventasPorDia->get($fecha);
+                $pago = $pagosPorDia->get($fecha);
+
+                return [
+                    'fecha' => $fecha,
+                    'ordenes' => (int) ($venta->ordenes ?? 0),
+                    'movimientos' => (int) ($pago->movimientos ?? 0),
+                    'vendido' => round((float) ($venta->vendido ?? 0), 2),
+                    'saldo_actual' => round((float) ($venta->saldo ?? 0), 2),
+                    'cobrado' => round((float) ($pago->cobrado ?? 0), 2),
+                ];
+            });
+
+        return response()->json(['hoy' => $hoy, 'dias' => $dias]);
+    }
+
     private function pendientesEstacion(string $codigo, Carbon $desde, Carbon $hasta): int
     {
         return OrdenDetalleEstacion::query()

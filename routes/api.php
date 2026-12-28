@@ -78,6 +78,7 @@ Route::middleware('jwt')->group(function () {
         Route::delete('auth/tv/devices/{device}', [TvAuthController::class, 'destroy']);
         Route::get('servicio/logros', [\App\Http\Controllers\ServicioLogrosAdminController::class, 'index']);
         Route::get('dashboard', [DashboardController::class, 'index']);
+        Route::get('dashboard/actividad', [DashboardController::class, 'actividad']);
         Route::get('reportes/ventas', [ReporteController::class, 'ventas']);
         Route::get('reportes/productos', [ReporteController::class, 'productos']);
         Route::get('reportes/rentabilidad', [ReporteController::class, 'rentabilidad']);
