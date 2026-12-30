@@ -82,8 +82,23 @@ Route::middleware('jwt')->group(function () {
         Route::get('reportes/ventas', [ReporteController::class, 'ventas']);
         Route::get('reportes/productos', [ReporteController::class, 'productos']);
         Route::get('reportes/rentabilidad', [ReporteController::class, 'rentabilidad']);
+        Route::get('proveedores/{proveedor}/productos', [\App\Http\Controllers\ProveedorController::class, 'productos']);
+        Route::apiResource('proveedores', \App\Http\Controllers\ProveedorController::class)
+            ->only(['index', 'store', 'update'])->parameters(['proveedores' => 'proveedor']);
+        Route::prefix('pedidos-compra')->controller(\App\Http\Controllers\CompraController::class)->group(function () {
+            Route::get('/', 'index');
+            Route::post('/', 'crear');
+            Route::get('cajas', 'cajas');
+            Route::get('{pedido}/historial', 'historial')->whereUuid('pedido');
+            Route::get('{pedido}/creditos', 'creditos')->whereUuid('pedido');
+            Route::post('{pedido}/pagos', 'pagar')->whereUuid('pedido');
+            Route::post('{pedido}/devoluciones', 'devolver')->whereUuid('pedido');
+            Route::post('{pedido}/simular', 'simular')->whereUuid('pedido');
+            Route::patch('{pedido}', 'actualizar')->whereUuid('pedido');
+        });
         Route::get('costos-productos', [\App\Http\Controllers\CosteoProductoController::class, 'index']);
         Route::get('costos-productos/{producto}', [\App\Http\Controllers\CosteoProductoController::class, 'show']);
+        Route::put('costos-productos/{producto}/calculo', [\App\Http\Controllers\CosteoProductoController::class, 'calculo']);
         Route::put('costos-productos/{producto}', [\App\Http\Controllers\CosteoProductoController::class, 'configurar']);
         Route::put('costos-productos/{producto}/opciones/{opcion}', [\App\Http\Controllers\CosteoProductoController::class, 'configurarOpcion']);
         Route::post('costos-productos/{producto}/compras', [\App\Http\Controllers\CosteoProductoController::class, 'recibir']);

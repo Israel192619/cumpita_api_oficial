@@ -87,6 +87,7 @@ class MovimientoCajaController extends Controller
     {
         return DB::transaction(function () use ($request, $id) {
             $movimiento = MovimientoCaja::whereKey($id)->lockForUpdate()->firstOrFail();
+            abort_if(DB::table("historial_compras")->where("movimiento_id", $movimiento->id)->exists(), 422, "Este movimiento pertenece a una compra.");
             $caja = Caja::whereKey($movimiento->caja_id)
                 ->where('user_id', auth('api')->id())
                 ->where('estado', 'abierta')

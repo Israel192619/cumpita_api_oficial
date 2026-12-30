@@ -290,6 +290,7 @@ class AjusteStockController extends Controller
         return DB::transaction(function () use ($ajuste) {
             $ajuste = AjusteStock::whereKey($ajuste->id)->lockForUpdate()->firstOrFail();
             abort_if($ajuste->costo_compra_unitario !== null, 422, 'Esta entrada pertenece a una compra con costo. Corrige el stock y su costo desde Administración.');
+            abort_if($ajuste->pedido_compra_id || $ajuste->operacion_costo_id, 422, "Corrige la recepción desde Compras.");
             if ($ajuste->revertido_por_ajuste_id) {
                 return response()->json(['message' => 'Este ajuste ya fue revertido.'], 422);
             }

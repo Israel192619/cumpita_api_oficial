@@ -6,13 +6,21 @@ use Illuminate\Database\Eloquent\Model;
 
 class OrdenDetalle extends Model
 {
+    protected function finishSave(array $options)
+    {
+        if ($this->isDirty('costo_partes') || $this->wasRecentlyCreated && $this->costo_partes) {
+            \App\Services\DiarioCosto::vincular($this);
+        }
+        parent::finishSave($options);
+    }
+
     protected static function booted(): void
     {
         static::saved(fn (OrdenDetalle $detalle) => app(\App\Services\KdsEstacionService::class)->sincronizarDetalle($detalle));
     }
 
     protected $table = 'orden_detalles'; 
-    protected $hidden = ['costo_unitario', 'costo_partes'];
+    protected $hidden = ['costo_revisado', 'costo_unitario', 'costo_partes'];
 
     protected $fillable = [
         'orden_id',
