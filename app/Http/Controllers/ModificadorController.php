@@ -102,8 +102,11 @@ class ModificadorController extends Controller
      */
     public function show(Modificador $modificadore)
     {
+        $modificadore->load(['opciones', 'estacion:id,nombre,codigo,activa']);
+        $modificadore->opciones->makeVisible(['hereda_costo', 'costo_unitario']);
+
         return response()->json([
-            'modificador' => $modificadore->load(['opciones', 'estacion:id,nombre,codigo,activa']),
+            'modificador' => $modificadore,
             'message' => 'Modificador obtenido exitosamente.'
         ], 200);
     }

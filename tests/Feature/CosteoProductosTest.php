@@ -23,6 +23,51 @@ use Tymon\JWTAuth\Facades\JWTAuth;
 class CosteoProductosTest extends TestCase
 {
     use RefreshDatabase;
+    public function test_variantes_heredan_el_costo_y_el_costo_propio_es_independiente(): void
+    {
+        [$admin, $cajero, $cliente, $producto] = $this->escenario();
+        $grupo = Modificador::create(['nombre' => 'Sabor', 'tipo' => 'unico', 'activo' => true]);
+        $naranja = $grupo->opciones()->create([
+            'nombre' => 'Naranja', 'precio_extra' => 0, 'activo' => true, 'maneja_stock' => true, 'stock' => 4,
+        ]);
+        $uva = $grupo->opciones()->create([
+            'nombre' => 'Uva', 'precio_extra' => 0, 'activo' => true, 'maneja_stock' => true, 'stock' => 4,
+        ]);
+        $producto->update(['maneja_stock' => false, 'stock' => null]);
+        $producto->opciones()->attach([$naranja->id, $uva->id]);
+        $base = '/api/costos-productos/'.$producto->id;
+        $opcionUrl = '/api/modificador-opciones/'.$uva->id.'/costo';
+        $this->withToken(JWTAuth::fromUser($cajero))->putJson($opcionUrl, ['hereda_costo' => true])->assertForbidden();
+        $this->withToken(JWTAuth::fromUser($admin))->putJson($base, ['metodo' => 'opciones', 'costo_unitario' => 2.5])
+            ->assertOk()->assertJsonPath('opciones.0.costo_efectivo', '2.5000');
+        $this->putJson($opcionUrl, ['hereda_costo' => false])->assertUnprocessable();
+        $this->putJson($opcionUrl, ['hereda_costo' => false, 'costo_unitario' => 3])->assertOk();
+        $id = (string) Str::uuid();
+        $compra = ['producto_id' => $producto->id, 'opcion_id' => $naranja->id, 'cantidad' => 2, 'costo_unitario' => 4];
+        $this->putJson($base.'/opciones/'.$naranja->id, ['hereda_costo' => true])->assertOk();
+        $this->postJson('/api/pedidos-compra', ['id' => $id, 'estado' => 'recibido', 'lineas' => [$compra]])->assertOk();
+        $this->assertSame('3.0000', $naranja->fresh()->costo_unitario);
+        $ventas = [];
+        foreach ([$naranja, $uva] as $opcion) {
+            $ventas[] = $this->vender($cajero, $cliente, $producto, [['modificador_opcion_id' => $opcion->id, 'precio_extra' => 0]]);
+        }
+        $this->assertSame('2.5000', $ventas[0]->detalles()->first()->costo_unitario);
+        $this->assertSame('3.0000', $ventas[1]->detalles()->first()->costo_unitario);
+        $this->withToken(JWTAuth::fromUser($admin));
+        $this->aplicarCambio("/api/pedidos-compra/$id", ['version' => 1, 'estado' => 'recibido', 'motivo' => 'Precio de factura',
+            'lineas' => [[...$compra, 'costo_unitario' => 7]]]);
+        $this->assertSame('4.0000', $naranja->fresh()->costo_unitario);
+        $fecha = now()->toDateString();
+        $this->getJson("/api/reportes/rentabilidad?desde=$fecha&hasta=$fecha")->assertOk()->assertJsonPath('resumen.costo', 5.5);
+        $this->putJson($base, ['metodo' => 'opciones', 'costo_unitario' => 4])->assertOk();
+        $this->putJson($opcionUrl, ['hereda_costo' => true])->assertOk()->assertJsonPath('hereda_costo', true);
+        $ultima = $this->vender($cajero, $cliente, $producto, [['modificador_opcion_id' => $uva->id, 'precio_extra' => 0]]);
+        $this->assertSame('4.0000', $ultima->detalles()->first()->costo_unitario);
+        $this->assertSame('3.0000', $ventas[1]->detalles()->first()->costo_unitario);
+        $sinVariante = $this->vender($cajero, $cliente, $producto);
+        $this->assertSame('4.0000', $sinVariante->detalles()->first()->costo_unitario);
+    }
+
 
     public function test_variante_corregida_ajusta_existencia_general_y_rentabilidad(): void
     {

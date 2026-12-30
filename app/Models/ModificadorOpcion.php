@@ -11,10 +11,11 @@ class ModificadorOpcion extends Model
     protected $table = 'modificador_opciones';
     protected $fillable = ['modificador_id', 'nombre', 'precio_extra', 'imagen', 'mostrar_imagen', 'activo', 'maneja_stock', 'stock', 'stock_minimo'];
     protected $appends = ['imagen_url'];
-    protected $hidden = ['costo_unitario'];
+    protected $hidden = ['costo_unitario', 'hereda_costo'];
     protected $casts = [
         'precio_extra' => 'decimal:2',
         'costo_unitario' => 'decimal:4',
+        'hereda_costo' => 'boolean',
         'activo' => 'boolean',
         'mostrar_imagen' => 'boolean',
         'maneja_stock' => 'boolean',
@@ -29,6 +30,11 @@ class ModificadorOpcion extends Model
                 StockActualizadoEvent::dispatch(null, (int) $opcion->stock, (int) $opcion->id);
             }
         });
+    }
+
+    public function heredaCosto(mixed $costoBase): bool
+    {
+        return $this->hereda_costo ?? ($costoBase !== null || $this->costo_unitario === null);
     }
 
     public function modificador()
