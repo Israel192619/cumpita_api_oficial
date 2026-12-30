@@ -732,7 +732,7 @@ class ServicioLogrosTest extends TestCase
   $this->assertSame('El monolito de 2001', $anterior[8]['nombre']);
   $this->assertSame(range(5, 45, 5), array_column($actual, 'cantidad'));
   $this->assertSame([
-   'El teléfono satelital del Espinosaurio',
+   'Teléfono satelital',
    'Tótem de El origen',
    'Jar Jar Binks',
    'La máquina FLDSMDFR',

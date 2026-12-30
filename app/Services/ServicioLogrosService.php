@@ -83,7 +83,7 @@ class ServicioLogrosService
             45 => 'El monolito de 2001',
         ],
         '2026-12-31' => [
-            5 => 'El teléfono satelital del Espinosaurio',
+            5 => 'Teléfono satelital',
             10 => 'Tótem de El origen',
             15 => 'Jar Jar Binks',
             20 => 'La máquina FLDSMDFR',
