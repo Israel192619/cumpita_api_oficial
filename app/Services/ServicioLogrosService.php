@@ -88,7 +88,7 @@ class ServicioLogrosService
             15 => 'Jar Jar Binks',
             20 => 'La máquina FLDSMDFR',
             25 => 'Isidorito Cañones',
-            30 => 'La pistola del Depredador',
+            30 => 'Pistola trofeo',
             35 => 'El brazo de Cobra',
             40 => 'El disco de identidad de Tron',
             45 => 'La mano del Terminator',

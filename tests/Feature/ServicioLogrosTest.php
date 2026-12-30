@@ -737,7 +737,7 @@ class ServicioLogrosTest extends TestCase
    'Jar Jar Binks',
    'La máquina FLDSMDFR',
    'Isidorito Cañones',
-   'La pistola del Depredador',
+   'Pistola trofeo',
    'El brazo de Cobra',
    'El disco de identidad de Tron',
    'La mano del Terminator',
