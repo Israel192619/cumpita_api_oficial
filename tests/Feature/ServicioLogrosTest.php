@@ -733,7 +733,7 @@ class ServicioLogrosTest extends TestCase
   $this->assertSame(range(5, 45, 5), array_column($actual, 'cantidad'));
   $this->assertSame([
    'El teléfono satelital del Espinosaurio',
-   'La peonza de El origen',
+   'Tótem de El origen',
    'Jar Jar Binks',
    'La máquina FLDSMDFR',
    'Isidorito Cañones',

@@ -84,7 +84,7 @@ class ServicioLogrosService
         ],
         '2026-12-31' => [
             5 => 'El teléfono satelital del Espinosaurio',
-            10 => 'La peonza de El origen',
+            10 => 'Tótem de El origen',
             15 => 'Jar Jar Binks',
             20 => 'La máquina FLDSMDFR',
             25 => 'Isidorito Cañones',
