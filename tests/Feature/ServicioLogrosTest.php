@@ -723,4 +723,27 @@ class ServicioLogrosTest extends TestCase
   $this->assertSame($actual['metas'], ServicioLogrosService::metasParaFecha('2026-12-25'));
  }
 
+
+ public function test_rotacion_del_31_preserva_el_historial_y_el_escalonado(): void
+ {
+  $anterior = ServicioLogrosService::metasParaFecha('2026-12-30');
+  $actual = ServicioLogrosService::metasParaFecha('2026-12-31');
+  $this->assertSame('La casa voladora de Up', $anterior[0]['nombre']);
+  $this->assertSame('El monolito de 2001', $anterior[8]['nombre']);
+  $this->assertSame(range(5, 45, 5), array_column($actual, 'cantidad'));
+  $this->assertSame([
+   'El teléfono satelital del Espinosaurio',
+   'La peonza de El origen',
+   'Jar Jar Binks',
+   'La máquina FLDSMDFR',
+   'Isidorito Cañones',
+   'La pistola del Depredador',
+   'El brazo de Cobra',
+   'El disco de identidad de Tron',
+   'La mano del Terminator',
+  ], array_column($actual, 'nombre'));
+  $this->assertSame(array_column($actual, 'nombre'), array_column($actual, 'material'));
+  $this->assertSame($actual, ServicioLogrosService::metasParaFecha('2027-01-01'));
+ }
+
 }
