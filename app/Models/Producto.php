@@ -6,6 +6,7 @@ use Illuminate\Database\Eloquent\Model;
 
 class Producto extends Model
 {
+    use RegistraInventario;
     protected $fillable = [
         'categoria_id', 
         'estacion_id',
@@ -23,12 +24,13 @@ class Producto extends Model
         'stock_pendiente_preparar',
     ];
     protected $appends = ['imagen_url', 'modificadores_estructurados'];
-    protected $hidden = ['metodo_costo', 'costo_unitario', 'receta_costos'];
+    protected $hidden = ['metodo_costo', 'costo_unitario', 'receta_costos', 'calculo_costos'];
 
     protected $casts = [
         'precio'       => 'decimal:2',
         'costo_unitario' => 'decimal:4',
         'receta_costos' => 'array',
+        'calculo_costos' => 'array',
         'activo'       => 'boolean',
         'maneja_stock' => 'boolean',
         'stock'        => 'integer',

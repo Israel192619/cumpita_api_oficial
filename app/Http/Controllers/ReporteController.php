@@ -135,7 +135,7 @@ class ReporteController extends Controller
             ->selectRaw("p.id, p.nombre, c.nombre as categoria, SUM(d.cantidad) as cantidad, SUM($venta) as total,
                 SUM(CASE WHEN d.costo_unitario IS NULL THEN d.cantidad ELSE 0 END) as sin_costo,
                 SUM(CASE WHEN d.costo_unitario IS NOT NULL THEN $venta ELSE 0 END) as venta_con_costo,
-                SUM(d.costo_unitario * d.cantidad) as costo")
+                SUM(COALESCE(d.costo_revisado, d.costo_unitario) * d.cantidad) as costo")
             ->get()->map(function ($fila) {
                 $costo = $fila->costo === null ? null : round((float) $fila->costo, 2);
                 $venta = round((float) $fila->venta_con_costo, 2);

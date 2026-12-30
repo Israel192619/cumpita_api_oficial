@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Model;
 
 class ModificadorOpcion extends Model
 {
+    use RegistraInventario;
     protected $table = 'modificador_opciones';
     protected $fillable = ['modificador_id', 'nombre', 'precio_extra', 'imagen', 'mostrar_imagen', 'activo', 'maneja_stock', 'stock', 'stock_minimo'];
     protected $appends = ['imagen_url'];

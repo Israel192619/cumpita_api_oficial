@@ -1408,7 +1408,7 @@ class OrdenController extends Controller
         ]);
     }
 
-    private function ajustarStock(?Producto $producto, int $diferenciaCantidad, ?float $costoDevuelto = null): void
+    private function ajustarStock(?Producto $producto, int $diferenciaCantidad, ?array $costoDevuelto = null): void
     {
         if (!$producto || !$producto->maneja_stock || $producto->stock === null || $diferenciaCantidad === 0) {
             return;
