@@ -82,6 +82,17 @@ class ServicioLogrosService
             40 => 'El endoesqueleto T-800',
             45 => 'El monolito de 2001',
         ],
+        '2026-12-31' => [
+            5 => 'Teléfono satelital',
+            10 => 'Tótem de El origen',
+            15 => 'Jar Jar Binks',
+            20 => 'La máquina FLDSMDFR',
+            25 => 'Isidorito Cañones',
+            30 => 'Pistola trofeo',
+            35 => 'El brazo de Cobra',
+            40 => 'El disco de identidad de Tron',
+            45 => 'La mano del Terminator',
+        ],
     ];
 
     public static function metasParaFecha(string $fecha): array
