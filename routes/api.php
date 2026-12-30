@@ -106,6 +106,7 @@ Route::middleware('jwt')->group(function () {
         Route::apiResource('roles', RoleController::class);
         Route::apiResource('users', UserController::class);
         Route::apiResource('estaciones-trabajo', EstacionTrabajoController::class);
+        Route::put('modificador-opciones/{opcion}/costo', [\App\Http\Controllers\CosteoProductoController::class, 'configurarCostoModificador']);
         Route::apiResource('modificadores', ModificadorController::class);
         Route::apiResource('categorias', CategoriaController::class)->except(['index', 'show']);
         Route::get('productos-excel/catalogo', [\App\Http\Controllers\ProductoImportController::class, 'catalogo']);

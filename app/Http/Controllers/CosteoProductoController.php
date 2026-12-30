@@ -7,6 +7,7 @@ use App\Models\ModificadorOpcion;
 use App\Models\Producto;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
 
 class CosteoProductoController extends Controller
 {
@@ -27,6 +28,8 @@ class CosteoProductoController extends Controller
 
     public function show(Producto $producto)
     {
+        $base = $producto->metodo_costo === 'opciones' ? $producto->costo_unitario : null;
+
         return response()->json($this->producto($producto) + [
             'precio' => $producto->precio,
             'calculo' => $producto->calculo_costos,
@@ -35,6 +38,8 @@ class CosteoProductoController extends Controller
                 ->where('modificador_opciones.activo', true)->get()->map(fn (ModificadorOpcion $opcion) => [
                     'id' => $opcion->id, 'nombre' => $opcion->nombre, 'grupo' => $opcion->modificador?->nombre,
                     'stock' => $opcion->stock, 'costo_unitario' => $opcion->costo_unitario,
+                    'hereda_costo' => $opcion->heredaCosto($base),
+                    'costo_efectivo' => $opcion->heredaCosto($base) ? $base : $opcion->costo_unitario,
                 ]),
         ]);
     }
@@ -127,7 +132,8 @@ class CosteoProductoController extends Controller
             $costo = match ($metodo) {
                 'receta' => round(collect($receta)->sum(fn ($fila) => $fila['costo'] / $fila['porciones']), 4),
                 'promedio' => $data['costo_unitario'] ?? null,
-                default => null,
+                'opciones' => array_key_exists('costo_unitario', $data) ? $data['costo_unitario'] :
+                    ($producto->metodo_costo === 'opciones' ? $producto->costo_unitario : null),
             };
             abort_if($costo > 10000000, 422, 'El costo por porción supera el límite permitido. Revisa el rendimiento.');
             $producto->forceFill(['metodo_costo' => $metodo, 'receta_costos' => $receta, 'costo_unitario' => $costo])->save();
@@ -138,14 +144,41 @@ class CosteoProductoController extends Controller
 
     public function configurarOpcion(Request $request, Producto $producto, ModificadorOpcion $opcion)
     {
-        $data = $request->validate(['costo_unitario' => 'required|numeric|min:0|max:10000000|decimal:0,4']);
+        $data = $this->validarCostoOpcion($request);
         DB::transaction(function () use ($producto, $opcion, $data) {
             $producto = Producto::lockForUpdate()->findOrFail($producto->id);
             $opcion = $this->opcionInventariable($producto, $opcion->id);
-            $opcion->forceFill(['costo_unitario' => $data['costo_unitario']])->save();
+            $this->guardarCostoOpcion($opcion, $data);
         });
 
         return $this->show($producto);
+    }
+
+    public function configurarCostoModificador(Request $request, ModificadorOpcion $opcion)
+    {
+        $data = $this->validarCostoOpcion($request);
+        return DB::transaction(function () use ($opcion, $data) {
+            $opcion = ModificadorOpcion::lockForUpdate()->findOrFail($opcion->id);
+            abort_unless($opcion->maneja_stock && $opcion->stock !== null, 422, 'Activa el stock de la variante para configurar su costo.');
+            $this->guardarCostoOpcion($opcion, $data);
+
+            return response()->json($opcion->only(['hereda_costo', 'costo_unitario']));
+        });
+    }
+
+    private function validarCostoOpcion(Request $request): array
+    {
+        return $request->validate([
+            'hereda_costo' => 'sometimes|boolean',
+            'costo_unitario' => [Rule::requiredIf(fn () => ! $request->boolean('hereda_costo')), 'nullable', 'numeric', 'min:0', 'max:10000000', 'decimal:0,4'],
+        ]);
+    }
+
+    private function guardarCostoOpcion(ModificadorOpcion $opcion, array $data): void
+    {
+        $hereda = (bool) ($data['hereda_costo'] ?? false);
+        // Preserve the option's stock valuation while it inherits its sales cost.
+        $opcion->forceFill(['hereda_costo' => $hereda] + ($hereda ? [] : ['costo_unitario' => $data['costo_unitario']]))->save();
     }
 
     public function recibir(Request $request, Producto $producto)

@@ -36,12 +36,26 @@ class CosteoProductoService
                 if (! $guardada && ! $opcion?->maneja_stock) {
                     continue;
                 }
-                $valor = $guardada ? $guardada['costo'] : $opcion->costo_unitario;
-                $registro = $guardada ? ($guardada['registro'] ?? null) : DiarioCosto::venta($opcion, $valor);
-                $partes[] = ['registro' => $registro, 'id' => (int) $id, 'costo' => $valor === null ? null : (float) $valor];
+                if ($guardada) {
+                    $partes[] = $guardada;
+                    continue;
+                }
+                $inventario = $opcion->costo_unitario;
+                $hereda = $opcion->heredaCosto($base);
+                $valor = $hereda ? $base : $inventario;
+                $partes[] = [
+                    'registro' => DiarioCosto::venta($opcion, $inventario, $hereda),
+                    'id' => (int) $id,
+                    'costo' => $valor === null ? null : (float) $valor,
+                    'hereda_costo' => $hereda,
+                    'costo_inventario' => $inventario === null ? null : (float) $inventario,
+                ];
             }
-            $costo = $partes && ! collect($partes)->contains(fn ($parte) => $parte['costo'] === null)
-                ? round(array_sum(array_column($partes, 'costo')), 4) : null;
+            $costo = match (true) {
+                $partes === [] => $base,
+                collect($partes)->contains(fn ($parte) => $parte['costo'] === null) => null,
+                default => round(array_sum(array_column($partes, 'costo')), 4),
+            };
         }
 
         return [
@@ -67,7 +81,12 @@ class CosteoProductoService
     {
         $opciones = array_values(array_filter($partes['opciones'] ?? [], fn ($parte) => $parte['id'] === $id));
 
-        return $opciones[$indice] ?? null;
+        $parte = $opciones[$indice] ?? null;
+        if ($parte && array_key_exists('costo_inventario', $parte)) {
+            $parte['costo'] = $parte['costo_inventario'];
+        }
+
+        return $parte;
     }
 
     public static function costoInventario(?array $partes): ?array
