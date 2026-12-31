@@ -11,6 +11,7 @@ use App\Events\OrdenCocinaActualizadaEvent;
 use App\Events\PreordenActualizadaEvent;
 use App\Events\CajaActualizadaEvent;
 use App\Events\StockActualizadoEvent;
+use App\Events\ReservaStockActualizadaEvent;
 use App\Events\ServicioFichaActualizadaEvent;
 use App\Models\HistorialCambioOrden;
 use App\Models\Orden;
@@ -494,9 +495,10 @@ class OrdenController extends Controller
             $this->recalcularTotales($orden);
             app(\App\Services\OrdenDestinoService::class)->sincronizar($orden);
 
+            $reservasLiberadas = 0;
             if ($request->filled('reserva_sesion_id')) {
-                ReservaStock::where('sesion_id', $request->reserva_sesion_id)->delete();
-                ReservaStockModificador::where('sesion_id', $request->reserva_sesion_id)->delete();
+                $reservasLiberadas = ReservaStock::where('sesion_id', $request->reserva_sesion_id)->delete();
+                $reservasLiberadas += ReservaStockModificador::where('sesion_id', $request->reserva_sesion_id)->delete();
             }
 
             $cajaPagoId = $this->registrarPagosIniciales(
@@ -507,6 +509,18 @@ class OrdenController extends Controller
             );
 
             DB::commit();
+
+            $stockGestionado = static fn ($item) => $item->maneja_stock && $item->stock !== null;
+            $productosAfectados = $productos->filter($stockGestionado)->keys()->all();
+            $opcionesAfectadas = $opcionesConStock->filter($stockGestionado)->keys()->all();
+            if ($productosAfectados || $opcionesAfectadas || $reservasLiberadas > 0) {
+                // Cada caja debe consultar su disponibilidad, que depende de las reservas de las demás.
+                $this->emitirEventoSeguro(
+                    new ReservaStockActualizadaEvent($productosAfectados, $opcionesAfectadas),
+                    'stock_venta',
+                    $orden->id
+                );
+            }
 
             if ($cajaPagoId !== null) {
                 $this->emitirEventoSeguro(new CajaActualizadaEvent($cajaPagoId, 'venta_registrada'), 'venta_registrada', $orden->id);
