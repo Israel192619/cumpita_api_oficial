@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Events\ReservaStockActualizadaEvent;
 use App\Models\Caja;
 use App\Models\Categoria;
 use App\Models\Cliente;
@@ -10,6 +11,7 @@ use App\Models\Producto;
 use App\Models\Role;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Str;
 use Tests\TestCase;
 use Tymon\JWTAuth\Facades\JWTAuth;
@@ -17,6 +19,29 @@ use Tymon\JWTAuth\Facades\JWTAuth;
 class VentaOfflineTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_vender_la_ultima_unidad_avisa_a_las_otras_cajas_una_sola_vez(): void
+    {
+        Event::fake([ReservaStockActualizadaEvent::class]);
+        [$cajero, $cliente, $producto] = $this->escenario(true);
+        $producto->update(['stock' => 1]);
+        $payload = $this->payload($cajero, $cliente, $producto, (string) Str::uuid(), null);
+        unset($payload['pagos']);
+
+        $this->withToken(JWTAuth::fromUser($cajero))->postJson('/api/ordenes', $payload)->assertCreated();
+        $this->assertSame(0, (int) $producto->fresh()->stock);
+        Event::assertDispatched(ReservaStockActualizadaEvent::class, fn ($evento) =>
+            $evento->productoIds === [$producto->id]);
+
+        $otraCaja = User::factory()->create(['role_id' => $cajero->role_id]);
+        $payload['usuario_origen_id'] = $otraCaja->id;
+        $payload['operacion_cliente_id'] = (string) Str::uuid();
+        $this->withToken(JWTAuth::fromUser($otraCaja))->postJson('/api/ordenes', $payload)
+            ->assertUnprocessable()
+            ->assertJsonPath('message', 'No hay suficiente stock para el producto Pescado grande.');
+        $this->assertDatabaseCount('ordenes', 1);
+        Event::assertDispatchedTimes(ReservaStockActualizadaEvent::class, 1);
+    }
 
     public function test_crea_orden_y_pago_en_una_sola_operacion(): void
     {
